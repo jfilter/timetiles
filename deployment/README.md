@@ -33,6 +33,8 @@ timetiles update     # refresh deployment files + images, redeploy
 timetiles check      # full verification
 ```
 
+**Before the first update from an automatically named Docker bridge**, plan a [network migration](#docker-bridge-and-host-firewall). The update runs Compose directly and can interrupt the stack when the network settings change.
+
 ## Directory Structure
 
 After installation, the bootstrap places a real git working tree at
@@ -83,6 +85,12 @@ Key variables in `.env.production`:
 | `PAYLOAD_SECRET`    | CMS encryption key (auto-generated)             |
 | `DOMAIN_NAME`       | Your domain (e.g., `app.example.com`)           |
 | `LETSENCRYPT_EMAIL` | Email for SSL notifications                     |
+
+## Docker bridge and host firewall
+
+Compose names the Linux bridge `br-timetiles` so firewall rules can match it after network recreation. If the name is taken, choose a free `DOCKER_BRIDGE_NAME` (up to 15 bytes) in `.env.production`. Keep `DOCKER_NETWORK_SUBNET` aligned with the scraper firewall rule.
+
+When migrating from an automatically named bridge, schedule downtime. Check that the new name is free and keep upstream filtering in place. On a Git-based installation, run `./timetiles down` with the old configuration, then run `./timetiles update` to install the new release and start the stack. This recreates the network and keeps named volumes. Verify the bridge with `ip link show br-timetiles` (or your chosen name), check `./timetiles status` and confirm web and scraper access. To roll back, bring the stack down, restore the previous Compose and firewall configuration, then bring it back up.
 
 ## Backup System
 

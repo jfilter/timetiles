@@ -549,6 +549,9 @@ volumes:
 networks:
   timetiles-network:
     driver: bridge
+    driver_opts:
+      # Host firewall rules must survive Compose network recreation.
+      com.docker.network.bridge.name: ${DOCKER_BRIDGE_NAME:-br-timetiles}
     # Pinned, not left to Docker's allocator.
     #
     # The host firewall has to name this range. worker-ingest reaches the
