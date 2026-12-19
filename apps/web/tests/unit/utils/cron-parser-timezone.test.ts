@@ -93,8 +93,32 @@ describe("Timezone-aware Cron Parser", () => {
     it("shifts a nonexistent local time forward during the spring transition", () => {
       const next = calculateNextCronRun("30 2 * * *", new Date("2024-03-31T00:00:00Z"), "Europe/Berlin");
 
-      // Croner shifts the nonexistent 02:30 to 03:30 CEST on the same day.
+      // TimeTiles shifts the nonexistent 02:30 to 03:30 CEST on the same day.
       expect(next?.toISOString()).toBe("2024-03-31T01:30:00.000Z");
+    });
+
+    it.each([
+      ["30,45 2 * * *", "Europe/Berlin", "2024-03-31T00:59:00Z", "2024-03-31T01:30:00.000Z"],
+      ["30 2,5 * * *", "Europe/Berlin", "2024-03-31T00:59:00Z", "2024-03-31T01:30:00.000Z"],
+      ["0 3 * * *", "Europe/Berlin", "2024-03-31T00:00:00Z", "2024-03-31T01:00:00.000Z"],
+      ["*/15 * * * *", "Europe/Berlin", "2024-03-31T00:59:00Z", "2024-03-31T01:00:00.000Z"],
+      ["15 2 * * *", "Australia/Lord_Howe", "2024-10-05T15:00:00Z", "2024-10-05T15:45:00.000Z"],
+    ])("handles %s across the spring gap in %s", (expression, zone, from, expected) => {
+      expect(calculateNextCronRun(expression, new Date(from), zone)?.toISOString()).toBe(expected);
+    });
+
+    it("does not replay interval jobs when the autumn clock repeats an hour", () => {
+      const next = calculateNextCronRun("*/15 * * * *", new Date("2024-10-27T00:59:00Z"), "Europe/Berlin");
+      expect(next?.toISOString()).toBe("2024-10-27T02:00:00.000Z");
+    });
+
+    it.each([
+      ["30 2 * * *", "2024-10-28T01:30:00.000Z"],
+      ["30 2,5 * * *", "2024-10-27T04:30:00.000Z"],
+      ["*/15 * * * *", "2024-10-27T02:00:00.000Z"],
+    ])("skips previously elapsed times for %s when restarted in the repeated hour", (expression, expected) => {
+      const next = calculateNextCronRun(expression, new Date("2024-10-27T01:05:00Z"), "Europe/Berlin");
+      expect(next?.toISOString()).toBe(expected);
     });
 
     it("does not repeat a local time during the autumn transition", () => {

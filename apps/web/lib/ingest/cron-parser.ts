@@ -16,6 +16,7 @@
 import { Cron } from "croner";
 
 import { defaultIfEmpty } from "@/lib/utils/strings";
+import { getDatePartsInTimezone, wallClockToUtc } from "@/lib/utils/timezone";
 
 /**
  * Create an inert schedule for validation or next-run calculation with Payload's cron engine.
@@ -29,10 +30,44 @@ export const createCronSchedule = (cronExpression: string, timezone = "UTC"): Cr
   return new Cron(cronExpression, { timezone: defaultIfEmpty(timezone, "UTC"), mode: "5-part", paused: true });
 };
 
+// Use the UTC fields as a wall clock so Croner can match times inside a DST gap.
+const localClock = (date: Date, zone: string): Date => {
+  const { year, month, day, hour, minute, second } = getDatePartsInTimezone(date, zone);
+  return new Date(Date.UTC(year, month - 1, day, hour, minute, second, date.getUTCMilliseconds()));
+};
+
+const firstOccurrence = (wall: Date, zone: string): Date => {
+  // Try the previous day's offset first to select the earlier occurrence in a repeated hour.
+  const previous = new Date(wall.getTime() - 86_400_000);
+  const offset = localClock(previous, zone).getTime() - previous.getTime();
+  const first = new Date(wall.getTime() - offset);
+  if (localClock(first, zone).getTime() === wall.getTime()) return first;
+
+  // A changed offset can also mean a spring gap. Shift the missing time forward by that gap.
+  return wallClockToUtc(
+    wall.getUTCFullYear(),
+    wall.getUTCMonth() + 1,
+    wall.getUTCDate(),
+    wall.getUTCHours(),
+    wall.getUTCMinutes(),
+    zone
+  );
+};
+
 export const calculateNextCronRun = (cronExpression: string, fromDate?: Date, timezone?: string): Date | null => {
   try {
-    const cron = createCronSchedule(cronExpression, timezone);
-    return cron.nextRun(fromDate ?? new Date());
+    const from = fromDate ?? new Date();
+    const cron = createCronSchedule(cronExpression);
+    if (!timezone || timezone === "UTC") return cron.nextRun(from);
+
+    let wall = cron.nextRun(localClock(from, timezone));
+    while (wall) {
+      const next = firstOccurrence(wall, timezone);
+      if (next > from) return next;
+      // A restart during the second occurrence must skip times that already ran in the first.
+      wall = cron.nextRun(wall);
+    }
+    return null;
   } catch {
     return null;
   }
