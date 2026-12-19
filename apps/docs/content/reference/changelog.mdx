@@ -8,6 +8,17 @@ See the [release process](/development/contributing/release-process) for how new
 
 Changes landed on `main` since the last tagged release.
 
+## [0.1.0-alpha.29] - 2026-12-19
+
+### Fixed
+
+- Deployment: pin the Docker Compose bridge name to `br-timetiles` (configurable via `DOCKER_BRIDGE_NAME`) so host firewall rules survive network recreation
+
+### Security
+
+- Deployment: update the production nginx image to `1.30.7` for CVE-2026-123007 and related vulnerabilities
+- Dependencies: bump `cross-spawn`, `dompurify`, `ws`, and `vite` overrides to patched releases
+
 ## [0.1.0-alpha.28] - 2026-11-09
 
 ### Fixed
