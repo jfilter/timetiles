@@ -133,9 +133,11 @@ test.describe("Import Wizard - Authentication", () => {
     await importPage.loginTab.click();
     await importPage.emailInput.fill("admin@example.com");
     await importPage.passwordInput.fill(TEST_CREDENTIALS.security.wrong);
-    await importPage.loginButton.click();
-
-    await page.waitForResponse((resp) => resp.url().includes("/api/auth/login"), { timeout: 5000 });
+    const [response] = await Promise.all([
+      page.waitForResponse((resp) => resp.url().includes("/api/auth/login"), { timeout: 5000 }),
+      importPage.loginButton.click(),
+    ]);
+    expect(response.status()).toBe(401);
 
     const signInHeading = page.getByRole("heading", { name: /sign in to continue/i });
     await expect(signInHeading).toBeVisible({ timeout: 5000 });
