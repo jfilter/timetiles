@@ -112,6 +112,15 @@ describe("Timezone-aware Cron Parser", () => {
       expect(next?.toISOString()).toBe("2024-10-27T02:00:00.000Z");
     });
 
+    it.each([
+      ["30 2 * * *", "2024-10-28T01:30:00.000Z"],
+      ["30 2,5 * * *", "2024-10-27T04:30:00.000Z"],
+      ["*/15 * * * *", "2024-10-27T02:00:00.000Z"],
+    ])("skips previously elapsed times for %s when restarted in the repeated hour", (expression, expected) => {
+      const next = calculateNextCronRun(expression, new Date("2024-10-27T01:05:00Z"), "Europe/Berlin");
+      expect(next?.toISOString()).toBe(expected);
+    });
+
     it("does not repeat a local time during the autumn transition", () => {
       const next = calculateNextCronRun("30 2 * * *", new Date("2024-10-27T00:31:00Z"), "Europe/Berlin");
 

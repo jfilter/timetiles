@@ -36,26 +36,38 @@ const localClock = (date: Date, zone: string): Date => {
   return new Date(Date.UTC(year, month - 1, day, hour, minute, second, date.getUTCMilliseconds()));
 };
 
+const firstOccurrence = (wall: Date, zone: string): Date => {
+  // Try the previous day's offset first to select the earlier occurrence in a repeated hour.
+  const previous = new Date(wall.getTime() - 86_400_000);
+  const offset = localClock(previous, zone).getTime() - previous.getTime();
+  const first = new Date(wall.getTime() - offset);
+  if (localClock(first, zone).getTime() === wall.getTime()) return first;
+
+  // A changed offset can also mean a spring gap. Shift the missing time forward by that gap.
+  return wallClockToUtc(
+    wall.getUTCFullYear(),
+    wall.getUTCMonth() + 1,
+    wall.getUTCDate(),
+    wall.getUTCHours(),
+    wall.getUTCMinutes(),
+    zone
+  );
+};
+
 export const calculateNextCronRun = (cronExpression: string, fromDate?: Date, timezone?: string): Date | null => {
   try {
-    const cron = createCronSchedule(cronExpression, timezone);
     const from = fromDate ?? new Date();
-    const next = cron.nextRun(from);
-    const zone = cron.options.timezone;
-    if (!next || !zone || zone === "UTC") return next;
+    const cron = createCronSchedule(cronExpression);
+    if (!timezone || timezone === "UTC") return cron.nextRun(from);
 
-    // Preserve the first occurrence in autumn and shift nonexistent spring times by the gap.
-    const wall = createCronSchedule(cronExpression).nextRun(localClock(from, zone));
-    if (!wall || wall.getTime() === localClock(next, zone).getTime()) return next;
-    const shifted = wallClockToUtc(
-      wall.getUTCFullYear(),
-      wall.getUTCMonth() + 1,
-      wall.getUTCDate(),
-      wall.getUTCHours(),
-      wall.getUTCMinutes(),
-      zone
-    );
-    return shifted > from ? shifted : next;
+    let wall = cron.nextRun(localClock(from, timezone));
+    while (wall) {
+      const next = firstOccurrence(wall, timezone);
+      if (next > from) return next;
+      // A restart during the second occurrence must skip times that already ran in the first.
+      wall = cron.nextRun(wall);
+    }
+    return null;
   } catch {
     return null;
   }
