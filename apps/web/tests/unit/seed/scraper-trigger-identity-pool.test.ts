@@ -23,7 +23,11 @@ import playwrightConfig from "@/playwright.config";
 
 describe("scraper-trigger identity pool", () => {
   // testInfo.retry runs 0..retries inclusive, so `retries: 2` produces attempts 0, 1, 2.
-  const maxRetries = playwrightConfig.retries ?? 0;
+  const configuredRetries = playwrightConfig.retries ?? 0;
+  const maxRetries =
+    typeof configuredRetries === "number"
+      ? configuredRetries
+      : Math.max(0, ...configuredRetries.map((entry) => entry.count));
   const attemptIndexes = Array.from({ length: maxRetries + 1 }, (_, retry) => retry);
 
   it("has one pool entry for every attempt the configured retries can produce", () => {
