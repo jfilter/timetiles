@@ -9,8 +9,8 @@
  * - Providing predefined schemas and geographic regions to ensure consistency.
  *
  * Note: This file exceeds the standard line limit because it contains extensive
- * seed data definitions that are more maintainable when co-located. Rules are disabled
- * via eslint.config.js for seed files.
+ * seed data definitions that are more maintainable when co-located. Rules are relaxed
+ * for seed files in .oxlintrc.json.
  *
  * @module
  */
@@ -221,7 +221,7 @@ export const TAGS = {
  * Pick random items from an array.
  */
 const pickRandom = <T>(arr: T[], count: number): T[] => {
-  const shuffled = [...arr].sort(() => Math.random() - 0.5);
+  const shuffled = [...arr].toSorted(() => Math.random() - 0.5);
   return shuffled.slice(0, count);
 };
 

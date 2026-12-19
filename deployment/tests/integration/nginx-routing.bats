@@ -17,8 +17,7 @@ setup() {
 # Helper: curl HTTPS with the correct domain resolved to 127.0.0.1
 #
 # -f matters: without it curl exits 0 for any response it managed to receive,
-# including a 502 from nginx with no upstream. "HTTPS health endpoint returns
-# 200" was asserting only that the TLS handshake succeeded.
+# including a 502 from nginx with no upstream.
 curl_https() {
     curl -fsk --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}$1"
 }
@@ -78,6 +77,20 @@ curl_https_head() {
 @test "X-Frame-Options header present" {
     run curl_https_head /api/health
     [[ "$output" == *"X-Frame-Options"* ]] || [[ "$output" == *"x-frame-options"* ]]
+}
+
+@test "embed pages can be framed by other origins" {
+    run curl_https_head /embed
+    echo "$output"
+    [[ "${output,,}" != *"x-frame-options"* ]]
+    [[ "${output,,}" == *"frame-ancestors *"* ]]
+    [[ "${output,,}" != *"frame-ancestors 'self'"* ]]
+}
+
+@test "non-embed pages keep the same-origin frame policy" {
+    run curl_https_head /explore
+    [[ "${output,,}" == *"x-frame-options"* ]]
+    [[ "${output,,}" == *"frame-ancestors 'self'"* ]]
 }
 
 @test "X-Content-Type-Options header present" {

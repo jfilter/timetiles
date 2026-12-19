@@ -204,7 +204,6 @@ describe("Dataset validation hooks", () => {
   });
 
   describe("external ID and mapping transform validation", () => {
-    // oxlint-disable-next-line @typescript-eslint/no-explicit-any
     const createDataset = async (extra: Record<string, any>) => {
       const catalog = await createCatalog(true, ownerUser.id);
       return payload.create({
@@ -229,7 +228,7 @@ describe("Dataset validation hooks", () => {
       autoDetected: false,
     });
 
-    // Build the canonical interpretation plan the hooks now read (ops + roles).
+    // Build the canonical interpretation plan the hooks read (ops + roles).
     // Typed loosely for the JSON `interpretationPlan` column on create/update.
     const plan = (transforms: ReturnType<typeof rename>[], roles?: Record<string, string>): Record<string, unknown> =>
       buildTestInterpretationPlan(roles ?? {}, transforms) as unknown as Record<string, unknown>;

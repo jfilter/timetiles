@@ -108,7 +108,6 @@ export const EventFilters = () => {
   const { data: statsData, isError: isStatsError } = useDataSourceStatsQuery();
   const { data: dataSources } = useDataSourcesQuery();
 
-  // Determine whether to show temporal filters based on visible datasets
   const showTemporalFilters = useMemo(
     () => hasVisibleTemporalData(dataSources?.datasets, filters),
     [dataSources?.datasets, filters]
@@ -119,7 +118,7 @@ export const EventFilters = () => {
     if (!showTemporalFilters && (filters.startDate != null || filters.endDate != null)) {
       clearDateRange();
     }
-  }, [showTemporalFilters]); // eslint-disable-line react-hooks/exhaustive-deps -- only react to visibility change
+  }, [showTemporalFilters, filters.startDate, filters.endDate, clearDateRange]);
 
   // Categorical + numeric range filters are dataset-specific (enum values /
   // number formats), so they only render when exactly one dataset is selected.
@@ -171,7 +170,7 @@ export const EventFilters = () => {
             <button
               type="button"
               onClick={clearDateRange}
-              className="text-muted-foreground hover:text-secondary dark:text-foreground/50 dark:hover:text-secondary mt-1 w-full text-center font-mono text-xs transition-colors"
+              className="text-muted-foreground hover:text-secondary mt-1 w-full text-center font-mono text-xs transition-colors"
             >
               {tExplore("clearDateFilters")}
             </button>

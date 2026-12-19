@@ -7,6 +7,7 @@
 import type { Payload } from "payload";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+import { PROCESSING_STAGE } from "@/lib/constants/ingest-constants";
 import { createDatabaseClient } from "@/lib/database/client";
 import { cleanupStuckScheduledIngestsJob } from "@/lib/jobs/handlers/cleanup-stuck-scheduled-ingests-job";
 import { reconcileFailedScheduledIngests } from "@/lib/jobs/handlers/schedule-manager/reconcile-failed-ingests";
@@ -16,6 +17,8 @@ import type { Catalog, User } from "@/payload-types";
 import {
   createIntegrationTestEnvironment,
   withCatalog,
+  withDataset,
+  withIngestFile,
   withScheduledIngest,
   withUsers,
 } from "../../setup/integration/environment";
@@ -96,6 +99,26 @@ describe("Cleanup Stuck Imports Job Integration", () => {
       expect(updated.lastError).toBe("Source unavailable after final retry");
       expect(updated.currentRetries).toBe(1);
       expect(updated.executionHistory).toHaveLength(1);
+    });
+
+    it("leaves a failure after dispatch to the run reconciliation", async () => {
+      const schedule = await createRunningSchedule();
+      await payload.create({
+        collection: "ingest-runs",
+        data: {
+          source: "scheduled",
+          scheduledIngest: schedule.id,
+          expectedSheets: 1,
+          outcome: "pending",
+          dispatchedAt: new Date().toISOString(),
+        },
+      });
+      await createJob(schedule.id);
+
+      expect(await reconcileFailedScheduledIngests(payload)).toBe(0);
+      const unchanged = await payload.findByID({ collection: "scheduled-ingests", id: schedule.id });
+      expect(unchanged.lastStatus).toBe("running");
+      expect(unchanged.currentRetries).toBe(0);
     });
 
     it("ignores failed jobs from an earlier run", async () => {
@@ -183,7 +206,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should find and reset imports stuck for more than 4 hours", async () => {
       const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000);
 
-      // Create stuck import
       const { scheduledIngest: stuckImport } = await withScheduledIngest(
         testEnv,
         testCatalog.id,
@@ -197,7 +219,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         }
       );
 
-      // Run cleanup job
       const result = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-1", task: "cleanup-stuck-scheduled-ingests" },
@@ -206,17 +227,58 @@ describe("Cleanup Stuck Imports Job Integration", () => {
       expect(result.output.resetCount).toBe(1);
       expect(result.output.totalRunning).toBe(1);
 
-      // Verify import was reset
       const resetImport = await payload.findByID({ collection: "scheduled-ingests", id: stuckImport.id });
 
       expect(resetImport.lastStatus).toBe("failed");
       expect(resetImport.lastError).toContain("stuck and automatically reset");
     });
 
+    it("fails only the stuck run's files and keeps an earlier run's pending review", async () => {
+      const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000);
+      const { scheduledIngest } = await withScheduledIngest(testEnv, testCatalog.id, "https://example.com/r.csv", {
+        user: testUser,
+        name: "Stuck After Paused Run",
+        frequency: "daily",
+        additionalData: { lastStatus: "running", lastRun: fiveHoursAgo.toISOString() },
+      });
+      const { dataset } = await withDataset(testEnv, testCatalog.id, { name: "Reaper Scope Dataset" });
+      const createRunFile = async (createdAt: Date) => {
+        const { ingestFile } = await withIngestFile(testEnv, testCatalog.id, "title,date\nA,2024-01-01\n", {
+          user: testUser.id,
+          status: "processing",
+          additionalData: { scheduledIngest: scheduledIngest.id, createdAt: createdAt.toISOString() },
+        });
+        const job = await payload.create({
+          collection: "ingest-jobs",
+          data: { ingestFile: ingestFile.id, dataset: dataset.id, stage: PROCESSING_STAGE.NEEDS_REVIEW },
+        });
+        return { ingestFile, job };
+      };
+      const earlier = await createRunFile(new Date(fiveHoursAgo.getTime() - 24 * 60 * 60 * 1000));
+      const current = await createRunFile(new Date(fiveHoursAgo.getTime() + 60_000));
+      await payload.update({
+        collection: "ingest-jobs",
+        id: current.job.id,
+        data: { stage: PROCESSING_STAGE.CREATE_EVENTS },
+      });
+
+      await cleanupStuckScheduledIngestsJob.handler({
+        req: { payload },
+        job: { id: "cleanup-scope", task: "cleanup-stuck-scheduled-ingests" },
+      });
+
+      const earlierFile = await payload.findByID({ collection: "ingest-files", id: earlier.ingestFile.id });
+      const earlierJob = await payload.findByID({ collection: "ingest-jobs", id: earlier.job.id });
+      const currentFile = await payload.findByID({ collection: "ingest-files", id: current.ingestFile.id });
+      expect(new Date(earlierFile.createdAt).getTime()).toBeLessThan(fiveHoursAgo.getTime());
+      expect(earlierFile.status).toBe("processing");
+      expect(earlierJob.stage).toBe(PROCESSING_STAGE.NEEDS_REVIEW);
+      expect(currentFile.status).toBe("failed");
+    });
+
     it("should not reset imports running for less than 4 hours", async () => {
       const oneHourAgo = new Date(Date.now() - 1 * 60 * 60 * 1000);
 
-      // Create recent import
       const recentImport = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -232,7 +294,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         },
       });
 
-      // Run cleanup job
       const result = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-2", task: "cleanup-stuck-scheduled-ingests" },
@@ -241,7 +302,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
       expect(result.output.resetCount).toBe(0);
       expect(result.output.totalRunning).toBe(1); // One running import found but not reset
 
-      // Verify import was not changed
       const unchangedImport = await payload.findByID({ collection: "scheduled-ingests", id: recentImport.id });
 
       expect(unchangedImport.lastStatus).toBe("running");
@@ -250,7 +310,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
 
     it("resets all 105 stuck schedules in one pass", async () => {
       const fourHoursAgo = new Date(Date.now() - 4 * 60 * 60 * 1000);
-      // Create 105 stuck imports
       for (let i = 0; i < 105; i++) {
         await payload.create({
           collection: "scheduled-ingests",
@@ -268,7 +327,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         });
       }
 
-      // Run cleanup job
       const result = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-4", task: "cleanup-stuck-scheduled-ingests" },
@@ -285,7 +343,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
 
       expect(resetCount.totalDocs).toBe(105);
 
-      // Verify none are still stuck
       const stillStuck = await payload.count({
         collection: "scheduled-ingests",
         where: { lastStatus: { equals: "running" } },
@@ -339,7 +396,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should cancel orphaned workflow jobs when resetting stuck import", async () => {
       const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000);
 
-      // Create stuck import
       const stuckImport = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -377,7 +433,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         } as Record<string, unknown>,
       });
 
-      // Run cleanup job
       const result = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-orphan-1", task: "cleanup-stuck-scheduled-ingests" },
@@ -440,7 +495,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should not cancel workflow jobs for non-stuck imports", async () => {
       const oneHourAgo = new Date(Date.now() - 1 * 60 * 60 * 1000);
 
-      // Create a recent (not stuck) import
       const recentImport = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -456,7 +510,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         },
       });
 
-      // Create an active workflow job for it
       const activeJob = await payload.create({
         collection: "payload-jobs" as const,
         data: {
@@ -467,7 +520,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         } as Record<string, unknown>,
       });
 
-      // Run cleanup job
       await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-orphan-2", task: "cleanup-stuck-scheduled-ingests" },
@@ -484,7 +536,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should continue processing when individual update fails", async () => {
       const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000);
 
-      // Create stuck imports
       const import1 = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -518,7 +569,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
       // Delete the second import to cause an error during processing
       await payload.delete({ collection: "scheduled-ingests", id: import2.id });
 
-      // Run cleanup job
       const result = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-error", task: "cleanup-stuck-scheduled-ingests" },
@@ -528,7 +578,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
       expect(result.output.resetCount).toBe(1);
       expect(result.output.totalRunning).toBe(1);
 
-      // Verify first import was reset
       const resetImport = await payload.findByID({ collection: "scheduled-ingests", id: import1.id });
 
       expect(resetImport.lastStatus).toBe("failed");
@@ -556,7 +605,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should be idempotent - safe to run multiple times", async () => {
       const sevenHoursAgo = new Date(Date.now() - 7 * 60 * 60 * 1000);
 
-      // Create stuck import
       const stuckImport = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -619,7 +667,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
 
       const webhookToken = stuckImport.webhookToken;
 
-      // Run cleanup job
       const cleanupResult = await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-webhook", task: "cleanup-stuck-scheduled-ingests" },
@@ -648,7 +695,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     it("should track cleanup in execution history", async () => {
       const nineHoursAgo = new Date(Date.now() - 9 * 60 * 60 * 1000);
 
-      // Create stuck import with existing history
       const stuckImport = await payload.create({
         collection: "scheduled-ingests",
         data: {
@@ -665,7 +711,6 @@ describe("Cleanup Stuck Imports Job Integration", () => {
         },
       });
 
-      // Run cleanup job
       await cleanupStuckScheduledIngestsJob.handler({
         req: { payload },
         job: { id: "cleanup-job-history", task: "cleanup-stuck-scheduled-ingests" },
@@ -764,11 +809,8 @@ describe("Cleanup Stuck Imports Job Integration", () => {
     });
 
     it("should handle concurrent creates without pool exhaustion", async () => {
-      // Regression test: concurrent payload.create() calls on collections with
-      // afterChange hooks that call quotaService used to exhaust the connection pool
-      // (max 5) because the quota service grabbed separate pool connections outside
-      // the hook's transaction. With the fix, quota operations reuse the hook's
-      // transaction via `req`, so concurrent creates work.
+      // Regression: concurrent payload.create() on collections whose afterChange hooks call quotaService
+      // must not exhaust the pool (max 5); quota operations reuse the hook's transaction via `req`.
       const tenHoursAgo = new Date(Date.now() - 10 * 60 * 60 * 1000);
 
       await Promise.all(

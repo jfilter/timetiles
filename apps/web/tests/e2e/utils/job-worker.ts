@@ -28,26 +28,20 @@ const IDLE_POLL_MS = 1000; // Sleep when no jobs found
 const BUSY_POLL_MS = 50; // Minimal delay between runs when processing
 const MAX_JOBS_PER_RUN = 50;
 
-let isRunning = true;
+const shutdown = new AbortController();
 
-// Handle graceful shutdown
-process.on("SIGTERM", () => {
-  console.log("[job-worker] Received SIGTERM, shutting down...");
-  isRunning = false;
-});
-
-process.on("SIGINT", () => {
-  console.log("[job-worker] Received SIGINT, shutting down...");
-  isRunning = false;
-});
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, () => {
+    console.log(`[job-worker] Received ${signal}, shutting down...`);
+    shutdown.abort();
+  });
+}
 
 const main = async () => {
   console.log("[job-worker] Starting job worker...");
-  // Log only the database name to verify the correct database is in use — never
-  // the DATABASE_URL itself, which carries credentials. The allowlist test is
-  // what actually guarantees that: on a URL without a path segment (e.g.
-  // "postgres://user:pass@host") `pop()` returns "user:pass@host" and would
-  // otherwise print the password.
+  // Log only the database name, never DATABASE_URL, which carries credentials. The allowlist
+  // test is what guarantees that: on a URL without a path ("postgres://user:pass@host")
+  // `pop()` returns the credentials segment.
   const dbUrl = process.env.DATABASE_URL ?? "";
   const dbNameCandidate = dbUrl.split("/").pop()?.split("?")[0] ?? "";
   const dbName = /^[\w-]+$/.test(dbNameCandidate) ? dbNameCandidate : "unknown";
@@ -64,9 +58,8 @@ const main = async () => {
   let loopCount = 0;
   const HEARTBEAT_INTERVAL = 30; // Log heartbeat every N loops
 
-  while (isRunning) {
+  while (!shutdown.signal.aborted) {
     try {
-      // Check for pending jobs before running
       const pending = await payload.find({
         collection: "payload-jobs",
         where: { completedAt: { exists: false } },

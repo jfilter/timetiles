@@ -8,8 +8,8 @@
  *   tsx scripts/check-ai.ts --files <pkg> <file...>  lint + typecheck the files only
  *   tsx scripts/check-ai.ts --format [path ...]      format check only
  *
- * `--files` lints the files with oxlint (no ESLint) and typechecks the whole
- * package, filtering diagnostics to the files.
+ * `--files` lints the files with oxlint and typechecks the whole package,
+ * filtering diagnostics to the files.
  *
  * @module
  * @category Scripts
@@ -105,7 +105,6 @@ const PACKAGES = [
   { name: "packages/shared", hasLint: true, hasTypecheck: true },
   { name: "packages/scraper", hasLint: true, hasTypecheck: true },
   { name: "apps/timescrape", hasLint: true, hasTypecheck: true },
-  { name: "packages/eslint-config", hasLint: true, hasTypecheck: false },
 ];
 
 const MAX_SAMPLE_ERRORS = 10;
@@ -141,7 +140,7 @@ const getLatestResultInfo = (dir: string): ResultFileInfo => {
       const filePath = path.join(dir, file);
       return { filePath, mtimeMs: fs.statSync(filePath).mtimeMs };
     })
-    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.filePath.localeCompare(a.filePath));
+    .toSorted((a, b) => b.mtimeMs - a.mtimeMs || b.filePath.localeCompare(a.filePath));
 
   return latestFile ? { path: latestFile.filePath, mtimeMs: latestFile.mtimeMs } : { path: null, mtimeMs: 0 };
 };
@@ -375,7 +374,7 @@ const lintFiles = (pkgPath: string, files: string[], toolFailures: string[]): Fi
   const failed: FileLintResult = { errors: 0, warnings: 0, ran: false, issues: [] };
   const configPath = path.resolve(process.cwd(), ".oxlintrc.json");
 
-  // An argument array, not a shell string: word-splitting paths with spaces made oxlint lint nothing.
+  // An argument array, not a shell string: word-splitting paths with spaces would make oxlint lint nothing.
   const lintRun = spawnSync(localBin("oxlint", pkgPath), ["--config", configPath, "--format=json", ...files], {
     encoding: "utf-8",
     cwd: pkgPath,

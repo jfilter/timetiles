@@ -4,6 +4,8 @@
 
 Accepted
 
+**Current state (2026-11-07):** the CSS sanitizer lives at `lib/security/css-sanitizer.ts` ([ADR 0038](0038-site-custom-css-sanitization.md)). `components/layout/layout-shell.tsx` was removed as unused; layout templates are stored on sites and pages, but no frontend component applies them.
+
 ## Context
 
 TimeTiles is a multi-tenant platform where each site deployment may need distinct visual branding, layout, and content structure. The existing customization surface is limited: sites have 3 color overrides (primary, secondary, background), a raw `headerHtml` textarea, and a fixed page builder with 11 hardcoded block types. Content editors cannot control per-block spacing or visibility, there is no reusable theme system, and developers cannot add new block types without modifying core code.
@@ -87,10 +89,10 @@ CMS-managed layout templates controlling header style, footer variant, content w
 
 - New `LayoutTemplates` collection with `headerVariant`, `footerVariant`, `contentMaxWidth`, `stickyHeader` fields
 - `defaultLayout` relationship on Sites, `layoutOverride` on Pages
-- `LayoutShell` component in the frontend layout resolves the active template and renders the appropriate header/footer/content structure
+- CMS pages resolve the active template server-side and render the matching header/footer/content structure; app routes keep their route-based chrome
 - Template inheritance: page override > site default > platform default
 
-Source: `lib/collections/layout-templates.ts`, `components/layout/layout-shell.tsx`, `app/[locale]/(frontend)/layout.tsx`
+Source: `lib/collections/layout-templates.ts`, `lib/services/resolution/layout-resolver.ts`, `components/layout/layout-frame.tsx`, `app/_components/page-chrome.tsx`
 
 ## Consequences
 

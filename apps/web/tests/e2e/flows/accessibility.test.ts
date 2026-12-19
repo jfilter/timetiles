@@ -8,8 +8,10 @@
  * @module
  * @category E2E Tests
  */
-import AxeBuilder from "@axe-core/playwright";
+import { AxeBuilder } from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
+
+import { MAIN_CONTENT_ID } from "@/components/layout/layout-frame";
 
 import { expect, test } from "../fixtures";
 import { showExplorerSurface } from "../pages/responsive-layout";
@@ -147,7 +149,6 @@ const analyzeAccessibility = async (testPage: Page, pageConfig: PageConfig, them
 
   await testPage.goto(pageConfig.path, { waitUntil: "domcontentloaded" });
 
-  // Verify theme was applied to <html>
   const hasDarkClass = await testPage.evaluate(() => document.documentElement.classList.contains("dark"));
   if (theme === "dark") {
     expect(hasDarkClass, "Expected .dark class on <html> for dark mode").toBe(true);
@@ -155,14 +156,16 @@ const analyzeAccessibility = async (testPage: Page, pageConfig: PageConfig, them
     expect(hasDarkClass, "Expected no .dark class on <html> for light mode").toBe(false);
   }
 
-  // Wait for page-specific content to render
   if (pageConfig.waitFor) {
     await pageConfig.waitFor(testPage);
   } else {
     await testPage.waitForLoadState("networkidle");
   }
 
-  // Build axe analysis
+  // axe's landmark rules are best practices outside the WCAG tags, so they are pinned here.
+  await expect(testPage.getByRole("main")).toHaveCount(1);
+  await expect(testPage.locator(`a[href="#${MAIN_CONTENT_ID}"]`)).toHaveCount(1);
+
   let builder = new AxeBuilder({ page: testPage }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]);
 
   // Exclude third-party elements that can't be fixed

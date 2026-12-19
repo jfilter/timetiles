@@ -222,7 +222,7 @@ EOF
     run "$TEST_CLI" backup uploads --offsite
     [ "$status" -eq 1 ]
     grep -q '^Offsite Backup Failed|' "$TEST_TEMP_DIR/alerts"
-    ! grep -q "^-r s3:fixture.test/backups backup" "$TEST_TEMP_DIR/restic-calls"
+    assert_file_lacks "$TEST_TEMP_DIR/restic-calls" "^-r s3:fixture.test/backups backup"
 }
 
 @test "backup with offsite fails when no offsite repository is configured" {
@@ -295,7 +295,7 @@ EOF
     printf '0 2 * * * %s/deployment/backups/auto-backup.sh\n' "$TEST_TEMP_DIR" > "$TEST_CRONTAB"
     run "$TEST_CLI" backup auto --disable
     [ "$status" -eq 0 ]
-    ! grep -q '[^[:space:]]' "$TEST_CRONTAB"
+    assert_file_lacks "$TEST_CRONTAB" '[^[:space:]]'
 }
 
 @test "backup auto preserves unrelated jobs and does not duplicate its own job" {
@@ -587,7 +587,13 @@ printf '%s\n' "$*" >> "$TEST_TEMP_DIR/git-calls"
 exit 0
 EOF
     printf '#!/bin/bash\nexit 0\n' > "$TEST_TEMP_DIR/bin/docker"
-    printf '#!/bin/bash\necho "unexpected network call: curl $*" >&2\nexit 1\n' > "$TEST_TEMP_DIR/bin/curl"
+    # The web health check after the deploy is the one call allowed; it answers healthy.
+    cat > "$TEST_TEMP_DIR/bin/curl" << 'EOF'
+#!/bin/bash
+[[ " $* " == *" http://localhost/api/health "* ]] && exit 0
+echo "unexpected network call: curl $*" >&2
+exit 1
+EOF
     chmod +x "$TEST_TEMP_DIR/bin/"*
     export PATH="$TEST_TEMP_DIR/bin:$PATH"
     unset TIMETILES_REPO_BRANCH
@@ -600,7 +606,7 @@ EOF
     [ "$status" -eq 0 ]
     grep -qxF -e "-C $TEST_TEMP_DIR fetch --depth 1 origin v1.4.0" "$TEST_TEMP_DIR/git-calls"
     grep -qxF -e "-C $TEST_TEMP_DIR reset --hard FETCH_HEAD" "$TEST_TEMP_DIR/git-calls"
-    ! grep -q 'origin main' "$TEST_TEMP_DIR/git-calls"
+    assert_file_lacks "$TEST_TEMP_DIR/git-calls" 'origin main'
 }
 
 @test "update follows the tracked branch for edge deployments" {
@@ -623,4 +629,16 @@ EOF
 
     [ "$status" -eq 1 ]
     [[ "$output" == *".env.production"* ]] || [[ "$output" == *"not found"* ]]
+}
+
+@test "setup generates the payload secret and the backup password" {
+    rm "$TEST_TEMP_DIR/deployment/.env.production"
+    cp "$DEPLOY_DIR/.env.production.example" "$TEST_TEMP_DIR/deployment/.env.production.example"
+
+    run "$TEST_CLI" setup
+    [ "$status" -eq 0 ]
+
+    local env_file="$TEST_TEMP_DIR/deployment/.env.production"
+    grep -Eq '^PAYLOAD_SECRET=[A-Za-z0-9]{20,}$' "$env_file"
+    grep -Eq '^RESTIC_PASSWORD=[A-Za-z0-9]{20,}$' "$env_file"
 }

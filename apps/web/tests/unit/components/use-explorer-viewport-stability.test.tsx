@@ -17,7 +17,7 @@ import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useExplorerViewport } from "@/app/[locale]/(frontend)/explore/_components/use-explorer-viewport";
+import { useExplorerViewport } from "@/app/[locale]/(frontend)/(app)/explore/_components/use-explorer-viewport";
 import { useUIStore } from "@/lib/store";
 
 const fakeLngLatBounds = {
@@ -63,9 +63,8 @@ describe("useExplorerViewport render stability", () => {
     const settledCount = renderCount;
     const settledBounds = result.current.debouncedSimpleBounds;
 
-    // With the loop, every additional 300 ms produced another render and a
-    // fresh debouncedSimpleBounds identity. Settled means: no further renders
-    // and a stable reference.
+    // A render loop would produce another render and a fresh debouncedSimpleBounds
+    // identity every 300 ms. Settled means: no further renders and a stable reference.
     act(() => {
       vi.advanceTimersByTime(3000);
     });

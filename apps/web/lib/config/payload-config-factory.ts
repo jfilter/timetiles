@@ -17,12 +17,12 @@ import { nodemailerAdapter } from "@payloadcms/email-nodemailer";
 import { lexicalEditor } from "@payloadcms/richtext-lexical";
 import { de } from "@payloadcms/translations/languages/de";
 import { en } from "@payloadcms/translations/languages/en";
-import nodemailer from "nodemailer";
+import { createTestAccount, createTransport } from "nodemailer";
 import type { Config, Plugin } from "payload";
 import { buildConfig } from "payload";
 import sharp from "sharp";
 
-import { isAdmin } from "@/lib/collections/shared-fields";
+import { isAdmin, isEditorOrAdmin } from "@/lib/collections/shared-fields";
 import Users from "@/lib/collections/users";
 import { getEnv } from "@/lib/config/env";
 import { ADMIN_ROUTE } from "@/lib/constants/routes";
@@ -41,30 +41,22 @@ import {
 } from "./payload-shared-config";
 
 export interface PayloadConfigOptions {
-  // Environment type
   environment?: "production" | "test" | "development";
 
-  // Database configuration
   databaseUrl?: string;
 
-  // Server configuration
   secret?: string;
   serverURL?: string;
 
-  // Feature flags
-  disableAdmin?: boolean;
   disableGraphQL?: boolean;
 
   // Collections to include (defaults to all)
   collections?: CollectionName[];
 
-  // Database pool configuration
   poolConfig?: { max?: number; connectionString?: string };
 
-  // Logging configuration
   logLevel?: "debug" | "info" | "warn" | "error" | "fatal" | "silent";
 
-  // Migration configuration
   runMigrations?: boolean;
 
   // Additional plugins (schema detection is always included)
@@ -94,7 +86,7 @@ const readCachedEtherealCredentials = (): EtherealCredentials | null => {
 
 /** Create a new ethereal.email test account and persist it to the cache file. */
 const provisionEtherealCredentials = async (): Promise<EtherealCredentials> => {
-  const testAccount = await nodemailer.createTestAccount();
+  const testAccount = await createTestAccount();
   const credentials: EtherealCredentials = { user: testAccount.user, pass: testAccount.pass };
 
   try {
@@ -108,7 +100,7 @@ const provisionEtherealCredentials = async (): Promise<EtherealCredentials> => {
 };
 
 const createEtherealTransport = (credentials: EtherealCredentials) =>
-  nodemailer.createTransport({
+  createTransport({
     host: "smtp.ethereal.email",
     port: 587,
     requireTLS: true,
@@ -147,7 +139,6 @@ const getEtherealTransport = async () => {
   }
 };
 
-// Helper to get logger configuration
 const getLogger = (logLevel: string | undefined, environment: string) => {
   if (logLevel === "silent" || environment === "test") {
     return { options: { level: "fatal" as const } };
@@ -158,7 +149,6 @@ const getLogger = (logLevel: string | undefined, environment: string) => {
   return undefined;
 };
 
-// Helper to create database adapter
 const createDbAdapter = (
   databaseUrl: string | undefined,
   environment: string,
@@ -188,12 +178,21 @@ const createDbAdapter = (
     prodMigrations: runMigrations ? DEFAULT_DB_CONFIG.prodMigrations : undefined,
   });
 
-// Helper to configure production-specific settings
 const configureProduction = (config: Config, serverURL: string) => {
   config.serverURL = serverURL;
   config.cors = [serverURL];
   config.csrf = [serverURL];
 };
+
+// Renders each message to JSON in memory; nothing leaves the process.
+const createInMemoryEmailAdapter = (env: ReturnType<typeof getEnv>) =>
+  nodemailerAdapter({
+    defaultFromAddress: env.EMAIL_FROM_ADDRESS,
+    defaultFromName: env.EMAIL_FROM_NAME,
+    // oxlint-disable-next-line sonarjs/no-clear-text-protocols -- JSON transport is in-memory; nothing is sent over the wire
+    transport: createTransport({ jsonTransport: true }),
+    skipVerify: true,
+  });
 
 const configureEmail = async (config: Config, env: ReturnType<typeof getEnv>, environment: string) => {
   // Build phase has no DB, no SMTP env, and no network access in CI; the
@@ -201,23 +200,30 @@ const configureEmail = async (config: Config, env: ReturnType<typeof getEnv>, en
   // api.nodemailer.com and fails the whole `next build`. Use the in-memory
   // jsonTransport during build so config evaluation completes.
   if (environment === "test" || env.NEXT_PHASE === "phase-production-build") {
-    config.email = nodemailerAdapter({
-      defaultFromAddress: env.EMAIL_FROM_ADDRESS,
-      defaultFromName: env.EMAIL_FROM_NAME,
-      // eslint-disable-next-line sonarjs/no-clear-text-protocols -- JSON transport is in-memory and test-only
-      transport: nodemailer.createTransport({ jsonTransport: true }),
-      skipVerify: true,
-    });
+    config.email = createInMemoryEmailAdapter(env);
+    return;
+  }
+
+  if (env.EMAIL_DISABLED) {
+    if (env.EMAIL_SMTP_HOST) {
+      throw new Error("EMAIL_DISABLED=true and EMAIL_SMTP_HOST are both set; remove one of them.");
+    }
+    // A no-op transport rather than none: Payload sends the verification email before it
+    // auto-verifies the first user, so a throwing transport locks out a fresh deployment.
+    config.email = createInMemoryEmailAdapter(env);
     return;
   }
 
   if (env.EMAIL_SMTP_HOST) {
+    const implicitTls = env.EMAIL_SMTP_PORT === 465;
     config.email = nodemailerAdapter({
       defaultFromAddress: env.EMAIL_FROM_ADDRESS,
       defaultFromName: env.EMAIL_FROM_NAME,
-      transport: nodemailer.createTransport({
+      transport: createTransport({
         host: env.EMAIL_SMTP_HOST,
         port: env.EMAIL_SMTP_PORT,
+        secure: implicitTls,
+        requireTLS: !implicitTls && env.EMAIL_SMTP_REQUIRE_TLS,
         auth: env.EMAIL_SMTP_USER ? { user: env.EMAIL_SMTP_USER, pass: env.EMAIL_SMTP_PASS } : undefined,
         // When the SMTP host is reached by a private IP but the server cert
         // names a public hostname, override the SNI/cert-validation name.
@@ -227,36 +233,12 @@ const configureEmail = async (config: Config, env: ReturnType<typeof getEnv>, en
     return;
   }
 
-  // Production without SMTP disables outgoing mail rather than falling through
-  // to Ethereal. Ethereal provisions a throwaway inbox through a third-party
-  // service, which is a development convenience and has no business being a
-  // production dependency -- and mail routed there is invisible to the operator
-  // anyway, so it only looks like it works.
-  //
-  // Disabling is deliberately not the same as leaving `config.email` unset:
-  // a configured no-op transport keeps sends from throwing, which is what
-  // matters for `registerFirstUser`. Payload sends the verification email
-  // before it auto-verifies the first user, so a transport that throws locks
-  // the operator out of a fresh deployment entirely.
+  // Ethereal is a third-party test inbox: mail sent there only looks delivered.
   if (environment === "production") {
-    // The logger is not built yet at config time, so this has to be console.
-    // The directive is oxlint's, not eslint's: only oxlint enforces no-console
-    // here, and eslint reports an `eslint-disable` for it as an unused
-    // directive -- one comment cannot satisfy both, and it must sit directly
-    // above the statement or "next line" lands on a comment.
-    // oxlint-disable-next-line no-console
-    console.warn(
-      "EMAIL_SMTP_HOST is not set — outgoing email is disabled. " +
-        "Account verification and password-reset messages will not be delivered."
+    throw new Error(
+      "EMAIL_SMTP_HOST is not set. Configure SMTP, or set EMAIL_DISABLED=true to run without " +
+        "outgoing mail (signup, password reset and email change are then unavailable)."
     );
-    config.email = nodemailerAdapter({
-      defaultFromAddress: env.EMAIL_FROM_ADDRESS,
-      defaultFromName: env.EMAIL_FROM_NAME,
-      // eslint-disable-next-line sonarjs/no-clear-text-protocols -- JSON transport is in-memory; nothing is sent over the wire
-      transport: nodemailer.createTransport({ jsonTransport: true }),
-      skipVerify: true,
-    });
-    return;
   }
 
   config.email = nodemailerAdapter({
@@ -321,7 +303,6 @@ export const buildConfigWithDefaults = async (options: PayloadConfigOptions = {}
     databaseUrl = env.DATABASE_URL,
     secret = env.PAYLOAD_SECRET,
     serverURL = env.NEXT_PUBLIC_PAYLOAD_URL,
-    disableAdmin = false,
     disableGraphQL = true,
     collections = Object.keys(COLLECTIONS) as CollectionName[],
     poolConfig,
@@ -330,13 +311,14 @@ export const buildConfigWithDefaults = async (options: PayloadConfigOptions = {}
     plugins = [],
   } = options;
 
-  // Build configuration
   // SECURITY: `secret` originates from `getEnv().PAYLOAD_SECRET`, which Zod-validates
   // at runtime and errors if missing. We intentionally do NOT fall back to a
   // guessable string here — a missing secret must hard-fail, never silently
   // downgrade to a known-public default.
   const config: Config = {
     secret: secret ?? getEnv().PAYLOAD_SECRET,
+    // Read by the patched payload-locked-documents collection (patches/payload@3.92.0.patch).
+    custom: { lockedDocumentsAccess: isEditorOrAdmin },
     i18n: { supportedLanguages: { en, de } },
     localization: {
       locales: [
@@ -349,7 +331,6 @@ export const buildConfigWithDefaults = async (options: PayloadConfigOptions = {}
     routes: { admin: ADMIN_ROUTE },
     admin: {
       user: collections?.includes("users") ? Users.slug : undefined,
-      disable: disableAdmin || environment === "test",
       components: { header: ["/components/admin/admin-header"], providers: ["/components/admin/admin-i18n-provider"] },
     },
     logger: getLogger(logLevel, environment),
@@ -374,7 +355,6 @@ export const buildConfigWithDefaults = async (options: PayloadConfigOptions = {}
 
   await configureEmail(config, env, environment);
 
-  // Add production-specific configuration
   if (environment === "production" && serverURL) {
     configureProduction(config, serverURL);
   }

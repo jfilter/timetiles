@@ -21,15 +21,14 @@ import {
 import { getTransactionAwareDrizzle } from "@/lib/database/drizzle-transaction";
 import { logError, logger } from "@/lib/logger";
 import { extractRelationId } from "@/lib/utils/relation-id";
-import { scheduled_ingests } from "@/payload-generated-schema";
+import { _scheduled_ingests_v, scheduled_ingests } from "@/payload-generated-schema";
 import type { ScheduledIngest } from "@/payload-types";
 
 /**
  * Thrown when the atomic claim loses to a concurrent trigger.
  *
  * A distinct type, not a message substring: every caller has to tell "someone else got there
- * first" (skip, or 409) apart from a real failure, and matching on wording meant a reworded
- * message would silently route the busy case into the error branch of four call sites.
+ * first" (skip, or 409) apart from a real failure without depending on message wording.
  */
 export class ScheduledIngestBusyError extends Error {
   constructor(scheduledIngestId: number | string) {
@@ -111,11 +110,12 @@ const triggerScheduledIngest = async (
   // Uses a single UPDATE with a WHERE guard — PostgreSQL row-level locking
   // ensures only one concurrent caller succeeds even under `read committed`.
   const db = await getTransactionAwareDrizzle(payload, options.req);
+  const lastRun = currentTime.toISOString();
   const claimResult = await db
     .update(scheduled_ingests)
     .set({
       lastStatus: "running",
-      lastRun: currentTime.toISOString(),
+      lastRun,
       ...(shouldResetRetries ? { currentRetries: 0 } : {}),
       ...(options.nextRun != null ? { nextRun: options.nextRun } : {}),
     })
@@ -132,6 +132,17 @@ const triggerScheduledIngest = async (
   if (claimResult.length === 0) {
     throw new ScheduledIngestBusyError(scheduledIngest.id);
   }
+
+  // Payload merges partial updates onto the latest version row, so a claim missing there is undone.
+  await db
+    .update(_scheduled_ingests_v)
+    .set({
+      version_lastStatus: "running",
+      version_lastRun: lastRun,
+      ...(shouldResetRetries ? { version_currentRetries: 0 } : {}),
+      ...(options.nextRun != null ? { version_nextRun: options.nextRun } : {}),
+    })
+    .where(and(eq(_scheduled_ingests_v.parent, scheduledIngest.id), eq(_scheduled_ingests_v.latest, true)));
 
   // Queue scheduled-ingest workflow
   const urlFetchJob = await payload.jobs.queue({
@@ -232,6 +243,6 @@ export const queueWebhookImport = async (
   } catch (queueError) {
     if (isScheduledIngestBusyError(queueError)) throw queueError;
     logError(queueError, "Failed to queue webhook job, claim reverted", { scheduledIngestId: scheduledIngest.id });
-    throw new Error("Failed to queue import job");
+    throw new Error("Failed to queue import job", { cause: queueError });
   }
 };

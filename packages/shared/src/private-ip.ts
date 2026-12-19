@@ -25,18 +25,18 @@ export const PRIVATE_IPV4_PATTERNS: readonly RegExp[] = [
  * IPv6 loopback and private patterns.
  *
  * These are matched against hostnames too, so ULA patterns must require a `:`
- * (never present in DNS names): a bare `/^fd/` prefix blocked every public
+ * (never present in DNS names): a bare `/^fd/` prefix would block every public
  * domain starting with "fd" (fda.gov, fdic.gov, ...). The `f[cd]` form also
  * covers the full fc00::/7 ULA range, not just the literal fc00:/fd00: hextets.
  */
 export const PRIVATE_IPV6_PATTERNS: readonly RegExp[] = [
   /^::1$/, // Loopback
   /^::$/, // Unspecified
-  /^fe80:/i, // Link-local
+  /^fe[89a-f][0-9a-f]:/i, // Link-local fe80::/10 and deprecated site-local fec0::/10
   /^f[cd][0-9a-f]{0,2}:/i, // Unique local (ULA, fc00::/7)
   /^\[::1\]$/, // Bracketed loopback
   /^\[::?\]$/, // Bracketed unspecified
-  /^\[fe80:/i, // Bracketed link-local
+  /^\[fe[89a-f][0-9a-f]:/i, // Bracketed link-local and site-local
   /^\[f[cd][0-9a-f]{0,2}:/i, // Bracketed ULA (fc00::/7)
 ];
 
@@ -60,7 +60,7 @@ export const PRIVATE_IPV6_PATTERNS: readonly RegExp[] = [
  * alternatives overlap, which backtracks — `security/detect-unsafe-regex` flags
  * it, rightly. Longest first, so `::ffff:` is not swallowed by the bare `::`.
  */
-// eslint-disable-next-line sonarjs/no-hardcoded-ip -- these are the reserved IANA prefixes themselves, not addresses of any host
+// oxlint-disable-next-line sonarjs/no-hardcoded-ip -- these are the reserved IANA prefixes themselves, not addresses of any host
 const IPV4_EMBEDDED_PREFIXES = ["64:ff9b::", "::ffff:", "::"];
 
 /** A dotted quad, as a human writes the mapped form. */

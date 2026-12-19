@@ -52,7 +52,6 @@ describe("Visibility and ownership sync cascade", () => {
       overrideAccess: true,
     });
 
-  // Helper: create dataset
   const createDataset = async (catalogId: number, name: string, isPublic: boolean) =>
     payload.create({
       collection: "datasets",
@@ -60,7 +59,6 @@ describe("Visibility and ownership sync cascade", () => {
       overrideAccess: true,
     });
 
-  // Helper: create an event in a dataset
   const createEvent = async (datasetId: number, suffix: string) =>
     payload.create({
       collection: "events",
@@ -74,7 +72,6 @@ describe("Visibility and ownership sync cascade", () => {
       overrideAccess: true,
     });
 
-  // Helper: create a dataset-schema in a dataset
   const createSchema = async (datasetId: number) =>
     payload.create({
       collection: "dataset-schemas",
@@ -91,11 +88,9 @@ describe("Visibility and ownership sync cascade", () => {
   const readEvent = async (eventId: number) =>
     payload.findByID({ collection: "events", id: eventId, overrideAccess: true });
 
-  // Helper: read schema by ID
   const readSchema = async (schemaId: number) =>
     payload.findByID({ collection: "dataset-schemas", id: schemaId, overrideAccess: true });
 
-  // Helper: read dataset by ID
   const readDataset = async (datasetId: number) =>
     payload.findByID({ collection: "datasets", id: datasetId, overrideAccess: true });
 
@@ -171,9 +166,7 @@ describe("Visibility and ownership sync cascade", () => {
     });
 
     it("propagates catalogIsPublic=true when catalog goes public", async () => {
-      // First make it private
       await payload.update({ collection: "catalogs", id: catalogId, data: { isPublic: false }, overrideAccess: true });
-      // Then make it public again
       await payload.update({ collection: "catalogs", id: catalogId, data: { isPublic: true }, overrideAccess: true });
 
       const updated = await readDataset(datasetId);
@@ -383,6 +376,69 @@ describe("Visibility and ownership sync cascade", () => {
     });
   });
 
+  describe("Trashed children", () => {
+    // A restored row must come back with current access fields, not the ones from before it was trashed.
+    const trash = async (collection: "datasets" | "events" | "dataset-schemas", id: number) =>
+      payload.update({ collection, id, data: { deletedAt: new Date().toISOString() }, overrideAccess: true });
+    const readTrashed = async (collection: "events" | "dataset-schemas", id: number) =>
+      payload.findByID({ collection, id, overrideAccess: true, trash: true });
+
+    it("catalog going private and changing owner reaches trashed datasets, events and schemas", async () => {
+      const catalog = await createCatalog(`Cat ${Date.now()}`, true, ownerUser.id);
+      const dataset = await createDataset(catalog.id, `DS ${Date.now()}`, true);
+      const event = await createEvent(dataset.id, "trashed-catalog");
+      const schema = await createSchema(dataset.id);
+      await trash("events", event.id);
+      await trash("dataset-schemas", schema.id);
+      await trash("datasets", dataset.id);
+
+      await payload.update({
+        collection: "catalogs",
+        id: catalog.id,
+        data: { isPublic: false, createdBy: adminUser.id },
+        overrideAccess: true,
+      });
+
+      const trashedDataset = await payload.findByID({
+        collection: "datasets",
+        id: dataset.id,
+        overrideAccess: true,
+        trash: true,
+      });
+      expect(trashedDataset.catalogIsPublic).toBe(false);
+      expect(trashedDataset.catalogCreatorId).toBe(adminUser.id);
+      expect(trashedDataset.deletedAt).toBeTruthy();
+      for (const child of [await readTrashed("events", event.id), await readTrashed("dataset-schemas", schema.id)]) {
+        expect(child.datasetIsPublic).toBe(false);
+        expect(child.catalogOwnerId).toBe(adminUser.id);
+        expect(child.deletedAt).toBeTruthy();
+      }
+    });
+
+    it("moving a dataset to another owner's private catalog reaches its trashed events and schemas", async () => {
+      const source = await createCatalog(`Source ${Date.now()}`, true, ownerUser.id);
+      const target = await createCatalog(`Target ${Date.now()}`, false, adminUser.id);
+      const dataset = await createDataset(source.id, `DS ${Date.now()}`, true);
+      const event = await createEvent(dataset.id, "trashed-dataset");
+      const schema = await createSchema(dataset.id);
+      await trash("events", event.id);
+      await trash("dataset-schemas", schema.id);
+
+      await payload.update({
+        collection: "datasets",
+        id: dataset.id,
+        data: { catalog: target.id },
+        overrideAccess: true,
+      });
+
+      for (const child of [await readTrashed("events", event.id), await readTrashed("dataset-schemas", schema.id)]) {
+        expect(child.datasetIsPublic).toBe(false);
+        expect(child.catalogOwnerId).toBe(adminUser.id);
+        expect(child.deletedAt).toBeTruthy();
+      }
+    });
+  });
+
   describe("Access control verification (end-to-end)", () => {
     it("after catalog goes private, anonymous users cannot read its events", async () => {
       const catalog = await createCatalog(`AC Cat ${Date.now()}`, true, ownerUser.id);
@@ -397,7 +453,6 @@ describe("Visibility and ownership sync cascade", () => {
       });
       expect(before.docs).toHaveLength(1);
 
-      // Make catalog private
       await payload.update({ collection: "catalogs", id: catalog.id, data: { isPublic: false }, overrideAccess: true });
 
       // Anonymous can no longer read the event
@@ -422,7 +477,6 @@ describe("Visibility and ownership sync cascade", () => {
       });
       expect(before.docs).toHaveLength(0);
 
-      // Make catalog public
       await payload.update({ collection: "catalogs", id: catalog.id, data: { isPublic: true }, overrideAccess: true });
 
       // Now anonymous can read
@@ -451,7 +505,6 @@ describe("Visibility and ownership sync cascade", () => {
       });
       expect(ownerBefore.docs).toHaveLength(1);
 
-      // Transfer ownership
       await payload.update({
         collection: "catalogs",
         id: catalog.id,

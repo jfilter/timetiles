@@ -52,13 +52,9 @@ describe("ingestJobsAccess", () => {
     });
   });
 
-  // Update is restricted to editors/admins (isEditorOrAdmin). Owners deliberately
-  // do NOT get generic REST update access: the pipeline fields (stage,
-  // schemaValidation.approved, dataset, duplicates.summary, ...) have no
-  // field-level write guard, so a forged owner PATCH could force-approve an
-  // import (bypassing the quota check) or reassign the dataset. Every legitimate
-  // owner mutation goes through /approve, /reset, /retry (Local API +
-  // overrideAccess). See lib/collections/ingest-jobs/access-control.ts.
+  // Update is editor/admin only. Pipeline fields have no field-level write guard, so an
+  // owner PATCH could force-approve an import or reassign the dataset; owner mutations
+  // go through /approve, /reset, /retry instead (Local API + overrideAccess).
   describe("update", () => {
     it("should allow editors and admins", async () => {
       mocks.isEditorOrAdmin.mockReturnValue(true);
@@ -124,17 +120,8 @@ describe("ingestJobsAccess", () => {
       expect(result).toBe(false);
     });
 
-    it("should allow when feature is enabled", async () => {
+    it("should deny a regular user even when the feature is enabled", async () => {
       mocks.mockIsEnabled.mockResolvedValue(true);
-      const req = { user: { id: 1, role: "user" }, payload: {} };
-
-      const result = await ingestJobsAccess.create({ req } as any);
-
-      expect(result).toBe(true);
-    });
-
-    it("should deny when feature is disabled", async () => {
-      mocks.mockIsEnabled.mockResolvedValue(false);
       const req = { user: { id: 1, role: "user" }, payload: {} };
 
       const result = await ingestJobsAccess.create({ req } as any);
@@ -142,9 +129,30 @@ describe("ingestJobsAccess", () => {
       expect(result).toBe(false);
     });
 
-    it("should deny a pending-deletion account even when the feature is enabled", async () => {
+    it("should allow an editor when the feature is enabled", async () => {
       mocks.mockIsEnabled.mockResolvedValue(true);
-      const req = { user: { id: 1, role: "user", deletionStatus: "pending_deletion" }, payload: {} };
+      mocks.isPrivileged.mockReturnValue(true);
+      const req = { user: { id: 1, role: "editor" }, payload: {} };
+
+      const result = await ingestJobsAccess.create({ req } as any);
+
+      expect(result).toBe(true);
+    });
+
+    it("should deny an editor when the feature is disabled", async () => {
+      mocks.mockIsEnabled.mockResolvedValue(false);
+      mocks.isPrivileged.mockReturnValue(true);
+      const req = { user: { id: 1, role: "editor" }, payload: {} };
+
+      const result = await ingestJobsAccess.create({ req } as any);
+
+      expect(result).toBe(false);
+    });
+
+    it("should deny a pending-deletion admin even when the feature is enabled", async () => {
+      mocks.mockIsEnabled.mockResolvedValue(true);
+      mocks.isPrivileged.mockReturnValue(true);
+      const req = { user: { id: 1, role: "admin", deletionStatus: "pending_deletion" }, payload: {} };
 
       const result = await ingestJobsAccess.create({ req } as any);
 

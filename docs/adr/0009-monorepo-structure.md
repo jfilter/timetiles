@@ -26,7 +26,6 @@ timetiles/
 │   ├── shared/                       # Code shared by web and timescrape
 │   ├── scraper/                      # Node.js scraper SDK and CLI
 │   ├── python/                       # Python scraper SDK
-│   ├── eslint-config/                # Shared ESLint configuration
 │   └── typescript-config/            # Shared TypeScript configuration
 ├── pnpm-workspace.yaml               # Workspace definition
 ├── turbo.json                        # Task pipeline configuration
@@ -46,7 +45,6 @@ timetiles/
 | `packages/shared`            | `@timetiles/shared`            | SSRF address classification and the scraper run contract    | `web`, `timescrape`             |
 | `packages/scraper`           | `@timetiles/scraper`           | Node.js scraper output SDK and `timetiles-scraper init` CLI | Published to npm                |
 | `packages/python`            | `timetiles`                    | Python scraper output SDK                                   | Published to PyPI               |
-| `packages/eslint-config`     | `@timetiles/eslint-config`     | ESLint flat configs                                         | All JavaScript packages         |
 | `packages/typescript-config` | `@timetiles/typescript-config` | Shared `tsconfig.json` base files                           | All JavaScript packages         |
 
 ### Why pnpm + Turborepo
@@ -116,14 +114,14 @@ Key commands and what they run:
 
 | Make Command    | Underlying Tool                      | Scope                                                       |
 | --------------- | ------------------------------------ | ----------------------------------------------------------- |
-| `make dev`      | `turbo run dev`                      | All apps in parallel                                        |
+| `make dev`      | `pnpm --filter web dev`              | Web app only, after starting the database                   |
 | `make check`    | `turbo run lint typecheck`           | All packages (lint + tsgo)                                  |
 | `make check-ai` | Custom script wrapping Turbo         | AI-formatted output, supports `PACKAGE` and `FILES` filters |
 | `make test-ai`  | `turbo run test:ai` or direct Vitest | AI-formatted output, supports `FILTER` pattern              |
 | `make build`    | `turbo run build`                    | Full production build                                       |
 | `make lint`     | `turbo run lint`                     | Lint across all packages                                    |
 
-Typechecking now runs through `tsgo` in both local development and CI. The primary commands are `make check` and `make typecheck`.
+Typechecking runs through `tsgo` in both local development and CI. The primary commands are `make check` and `make typecheck`.
 
 ### CI/CD Pipeline
 
@@ -132,24 +130,25 @@ GitHub Actions workflows are organized as reusable workflows composed by a top-l
 ```
 ci.yml (push to main, PRs)
 ├── build.yml          Build & Quality Checks
-│   ├── Generate API docs (TypeDoc)
-│   ├── Lint (ESLint full, all packages except docs)
+│   ├── Check formatting (oxfmt)
+│   ├── Lint (oxlint, all packages)
 │   ├── Typecheck (tsgo full, all packages)
+│   ├── Check the committed OpenAPI spec
 │   ├── Lint infrastructure (actionlint, hadolint, checkmake, shellcheck)
+│   ├── Test UI package, scraper runner, and Python SDK; build Storybook
 │   └── Build web app (next build --experimental-build-mode compile)
 │
 ├── check-payload-types.yml
 │   └── Verify Payload CMS generated types are in sync
 │
-├── test-unit-integration.yml  (needs: build, check-payload-types)
+├── test-unit-integration.yml  (parallel to build)
 │   ├── PostgreSQL + PostGIS service container
 │   ├── Run tests with coverage (Vitest)
 │   └── SonarCloud scan
 │
-└── test-e2e.yml  (needs: build, check-payload-types)
+└── test-e2e.yml  (parallel to build)
     ├── PostgreSQL + PostGIS service container
-    ├── Download build artifact from build job
-    ├── Playwright tests (parallel workers)
+    ├── Playwright tests (parallel workers; global setup builds the app)
     └── Upload failure artifacts (traces, screenshots)
 ```
 
@@ -165,13 +164,13 @@ Additional standalone workflows:
 | `publish-scraper-python.yml` | `python-v*` tags                    | Publish the Python SDK to PyPI                                                                      |
 | `logo-assets.yml`            | Manual                              | Generate logo assets                                                                                |
 
-The build artifact (`.next` directory) is shared between the build job and E2E tests via `actions/upload-artifact`, avoiding a redundant rebuild.
+The web build in `build.yml` is a gate only; the E2E workflow builds the app again in its global setup rather than downloading an artifact.
 
 ## Consequences
 
 - All packages share a single `pnpm-lock.yaml`, ensuring consistent dependency resolution across the monorepo
 - Adding a new package requires only creating a directory under `apps/` or `packages/` and adding a `package.json` -- Turborepo discovers it automatically via the pnpm workspace globs
-- The two configuration packages (`eslint-config`, `typescript-config`) keep lint and compiler settings consistent without per-package duplication; formatting is a single root oxfmt configuration (ADR 0014)
+- The `typescript-config` package keeps compiler settings consistent without per-package duplication; linting is a single root `.oxlintrc.json` and formatting a single root oxfmt configuration (ADR 0014)
 - CI runs lint and typecheck across all packages in a single job, catching cross-package breakages early
 - The `catalog:` version pinning means upgrading React or Next.js is a single-line change in `pnpm-workspace.yaml` rather than editing every `package.json`
 - Turborepo's caching means incremental builds and test runs are fast, but the cache can occasionally serve stale results -- `turbo run build --force` bypasses it when needed

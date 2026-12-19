@@ -22,8 +22,8 @@ const { mockGetPayload, mockTestConfiguration } = vi.hoisted(() => ({
 
 vi.mock("payload", () => ({ getPayload: mockGetPayload }));
 
-// The geocoding check now performs a live probe, so the service has to be
-// stubbed here or every health test would try to reach a real provider.
+// The geocoding check performs a live probe, so the service is stubbed here or every
+// health test would try to reach a real provider.
 vi.mock("@/lib/services/geocoding/geocoding-service", () => ({
   createGeocodingService: vi.fn(() => ({ testConfiguration: mockTestConfiguration })),
 }));
@@ -99,34 +99,27 @@ describe("health", () => {
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
+      vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results).toHaveProperty("env");
-        expect(results).toHaveProperty("uploads");
-        expect(results).toHaveProperty("geocoding");
-        expect(results).toHaveProperty("email");
-        expect(results).toHaveProperty("cms");
-        expect(results).toHaveProperty("migrations");
-        expect(results).toHaveProperty("postgis");
-        expect(results).toHaveProperty("dbFunctions");
-        expect(results).toHaveProperty("dbSize");
+      expect(results).toHaveProperty("env");
+      expect(results).toHaveProperty("uploads");
+      expect(results).toHaveProperty("geocoding");
+      expect(results).toHaveProperty("email");
+      expect(results).toHaveProperty("cms");
+      expect(results).toHaveProperty("migrations");
+      expect(results).toHaveProperty("postgis");
+      expect(results).toHaveProperty("dbFunctions");
+      expect(results).toHaveProperty("dbSize");
 
-        for (const key of Object.keys(results)) {
-          const result = results[key as keyof typeof results];
-          expect(result).toHaveProperty("status");
-          expect(result).toHaveProperty("message");
-          expect(["healthy", "error", "degraded"]).toContain(result.status);
-        }
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
+      for (const key of Object.keys(results)) {
+        const result = results[key as keyof typeof results];
+        expect(result).toHaveProperty("status");
+        expect(result).toHaveProperty("message");
+        expect(["healthy", "error", "degraded"]).toContain(result.status);
       }
     });
 
@@ -135,22 +128,15 @@ describe("health", () => {
       vi.mocked(fs.access).mockRejectedValue(new Error("No access"));
       vi.mocked(fs.readdir).mockRejectedValue(new Error("No dir"));
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      process.env.PAYLOAD_SECRET = "test";
-      process.env.DATABASE_URL = "test";
+      vi.stubEnv("PAYLOAD_SECRET", "test");
+      vi.stubEnv("DATABASE_URL", "test");
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results.env.status).toBe("healthy");
-        expect(results.cms.status).toBe("error");
-        expect(results.postgis.status).toBe("error");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-      }
+      expect(results.env.status).toBe("healthy");
+      expect(results.cms.status).toBe("error");
+      expect(results.postgis.status).toBe("error");
     });
 
     it("should report error when required environment variables are missing", async () => {
@@ -164,67 +150,47 @@ describe("health", () => {
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      delete process.env.PAYLOAD_SECRET;
-      delete process.env.DATABASE_URL;
+      vi.stubEnv("PAYLOAD_SECRET", undefined);
+      vi.stubEnv("DATABASE_URL", undefined);
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results.env.status).toBe("error");
-        expect(results.env.message).toContain("Missing required environment variables");
-        expect(results.env.message).toContain("PAYLOAD_SECRET");
-        expect(results.env.message).toContain("DATABASE_URL");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-      }
+      expect(results.env.status).toBe("error");
+      expect(results.env.message).toContain("Missing required environment variables");
+      expect(results.env.message).toContain("PAYLOAD_SECRET");
+      expect(results.env.message).toContain("DATABASE_URL");
     });
 
-    // Downgraded from error to degraded on purpose: running without outgoing
-    // mail is now a supported configuration. The example deployment config
-    // ships EMAIL_SMTP_HOST unset, because a placeholder host made every send
-    // fail -- including the one Payload sends while registering the first
-    // admin, which locked operators out of fresh deployments entirely.
-    it("should report degraded for email in production without SMTP", async () => {
-      const mockPayload = {
-        find: vi.fn().mockResolvedValue({ totalDocs: 1, docs: [] }),
-        db: {
-          drizzle: { execute: vi.fn().mockResolvedValue({ rowCount: 1, rows: [{ exists: true, size: "50 MB" }] }) },
-        },
-      };
-      mockGetPayload.mockResolvedValue(mockPayload);
-      vi.mocked(fs.access).mockResolvedValue(undefined);
-      vi.mocked(fs.readdir).mockResolvedValue([] as never);
+    it.each([
+      { emailDisabled: undefined, status: "error", message: "EMAIL_DISABLED is not true" },
+      { emailDisabled: "true", status: "degraded", message: "EMAIL_DISABLED=true" },
+    ])(
+      "reports $status for email in production without SMTP when EMAIL_DISABLED=$emailDisabled",
+      async ({ emailDisabled, status, message }) => {
+        const mockPayload = {
+          find: vi.fn().mockResolvedValue({ totalDocs: 1, docs: [] }),
+          db: {
+            drizzle: { execute: vi.fn().mockResolvedValue({ rowCount: 1, rows: [{ exists: true, size: "50 MB" }] }) },
+          },
+        };
+        mockGetPayload.mockResolvedValue(mockPayload);
+        vi.mocked(fs.access).mockResolvedValue(undefined);
+        vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      const origSmtpHost = process.env.EMAIL_SMTP_HOST;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
-      vi.stubEnv("NODE_ENV", "production");
-      delete process.env.EMAIL_SMTP_HOST;
-      resetEnv();
+        vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+        vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
+        vi.stubEnv("NODE_ENV", "production");
+        vi.stubEnv("EMAIL_SMTP_HOST", undefined);
+        vi.stubEnv("EMAIL_DISABLED", emailDisabled);
+        resetEnv();
 
-      try {
         const results = await runHealthChecks();
 
-        expect(results.email.status).toBe("degraded");
-        expect(results.email.message).toContain("SMTP not configured");
-        expect(results.email.message).toContain("disabled");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-        vi.unstubAllEnvs();
-        if (origSmtpHost === undefined) {
-          delete process.env.EMAIL_SMTP_HOST;
-        } else {
-          process.env.EMAIL_SMTP_HOST = origSmtpHost;
-        }
+        expect(results.email.status).toBe(status);
+        expect(results.email.message).toContain(message);
       }
-    });
+    );
 
     it("should report error when EMAIL_SMTP_HOST is a placeholder", async () => {
       const mockPayload = {
@@ -237,33 +203,18 @@ describe("health", () => {
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      const origSmtpHost = process.env.EMAIL_SMTP_HOST;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
+      vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
       vi.stubEnv("NODE_ENV", "production");
-      // The exact value the example config used to ship.
-      process.env.EMAIL_SMTP_HOST = "smtp.example.com";
+      // A placeholder host that never resolves.
+      vi.stubEnv("EMAIL_SMTP_HOST", "smtp.example.com");
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        // Previously reported "healthy" purely because the variable was set,
-        // while every send failed with ENOTFOUND.
-        expect(results.email.status).toBe("error");
-        expect(results.email.message).toContain("placeholder");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-        vi.unstubAllEnvs();
-        if (origSmtpHost === undefined) {
-          delete process.env.EMAIL_SMTP_HOST;
-        } else {
-          process.env.EMAIL_SMTP_HOST = origSmtpHost;
-        }
-      }
+      // Must not report healthy just because the variable is set; every send fails with ENOTFOUND.
+      expect(results.email.status).toBe("error");
+      expect(results.email.message).toContain("placeholder");
     });
 
     it("should report healthy email with SMTP and authentication configured", async () => {
@@ -299,11 +250,9 @@ describe("health", () => {
       expect(results.email.message).not.toContain("with authentication");
     });
 
-    // docker-compose.prod.yml defaults both credential vars to empty, so a user
-    // set without a password is a realistic misconfiguration. It used to report
-    // "SMTP configured (host) with authentication" while every send failed with
-    // EAUTH -- which send-email-job treats as terminal, cancelling the job so
-    // nothing is ever retried.
+    // docker-compose.prod.yml defaults both credential vars to empty, so a user without a
+    // password is a realistic misconfiguration. Every send then fails with EAUTH, which
+    // send-email-job treats as terminal, so nothing is ever retried.
     it("should report error when EMAIL_SMTP_USER is set without EMAIL_SMTP_PASS", async () => {
       mockGetPayload.mockResolvedValue(createMockPayload());
       vi.mocked(fs.access).mockResolvedValue(undefined);
@@ -342,31 +291,17 @@ describe("health", () => {
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      const origSmtpHost = process.env.EMAIL_SMTP_HOST;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
+      vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
       vi.stubEnv("NODE_ENV", "development");
-      delete process.env.EMAIL_SMTP_HOST;
+      vi.stubEnv("EMAIL_SMTP_HOST", undefined);
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results.email.status).toBe("degraded");
-        expect(results.email.message).toContain("Development mode");
-        expect(results.email.message).toContain("ethereal.email");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-        vi.unstubAllEnvs();
-        if (origSmtpHost === undefined) {
-          delete process.env.EMAIL_SMTP_HOST;
-        } else {
-          process.env.EMAIL_SMTP_HOST = origSmtpHost;
-        }
-      }
+      expect(results.email.status).toBe("degraded");
+      expect(results.email.message).toContain("Development mode");
+      expect(results.email.message).toContain("ethereal.email");
     });
 
     it("should report degraded geocoding when no providers are enabled", async () => {
@@ -380,23 +315,16 @@ describe("health", () => {
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
+      vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results.geocoding.status).toBe("degraded");
-        expect(results.geocoding.message).toContain("No enabled geocoding providers");
-        // Nothing to probe, so the provider must not be contacted at all.
-        expect(mockTestConfiguration).not.toHaveBeenCalled();
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-      }
+      expect(results.geocoding.status).toBe("degraded");
+      expect(results.geocoding.message).toContain("No enabled geocoding providers");
+      // Nothing to probe, so the provider must not be contacted at all.
+      expect(mockTestConfiguration).not.toHaveBeenCalled();
     });
 
     it("should report healthy geocoding only after a provider answers a live probe", async () => {
@@ -412,9 +340,8 @@ describe("health", () => {
       expect(mockTestConfiguration).toHaveBeenCalledTimes(1);
     });
 
-    // The bug this check exists for: an expired key or upstream outage fails
-    // every geocode-batch job, while the old row-count check reported
-    // "1 enabled provider(s) found" and stayed green.
+    // Regression: an expired key or upstream outage fails every geocode-batch job, so a
+    // count of enabled providers alone must not report healthy.
     it("should report error when every enabled provider fails the live probe", async () => {
       mockGetPayload.mockResolvedValue(createMockPayload());
       vi.mocked(fs.access).mockResolvedValue(undefined);
@@ -509,28 +436,15 @@ describe("health", () => {
       vi.mocked(fs.access).mockRejectedValue(new Error("ENOENT"));
       vi.mocked(fs.readdir).mockResolvedValue([] as never);
 
-      const origSecret = process.env.PAYLOAD_SECRET;
-      const origDbUrl = process.env.DATABASE_URL;
-      const origCI = process.env.CI;
-      process.env.PAYLOAD_SECRET = "test-secret";
-      process.env.DATABASE_URL = "postgres://localhost/test";
-      process.env.CI = "true";
+      vi.stubEnv("PAYLOAD_SECRET", "test-secret");
+      vi.stubEnv("DATABASE_URL", "postgres://localhost/test");
+      vi.stubEnv("CI", "true");
       resetEnv();
 
-      try {
-        const results = await runHealthChecks();
+      const results = await runHealthChecks();
 
-        expect(results.uploads.status).toBe("degraded");
-        expect(results.uploads.message).toContain("CI environment");
-      } finally {
-        process.env.PAYLOAD_SECRET = origSecret;
-        process.env.DATABASE_URL = origDbUrl;
-        if (origCI === undefined) {
-          delete process.env.CI;
-        } else {
-          process.env.CI = origCI;
-        }
-      }
+      expect(results.uploads.status).toBe("degraded");
+      expect(results.uploads.message).toContain("CI environment");
     });
   });
 });

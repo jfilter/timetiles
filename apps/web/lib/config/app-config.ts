@@ -107,21 +107,16 @@ const RATE_LIMIT_ENDPOINTS = [
 /**
  * All rate limit endpoint names.
  *
- * Derived from {@link RATE_LIMIT_ENDPOINTS}: restating the list as a hand-written
- * union let the two drift — a new endpoint validated at runtime was still a type
- * error at the route that used it.
+ * Derived from {@link RATE_LIMIT_ENDPOINTS} so the runtime list and the type cannot drift.
  */
 export type RateLimitName = (typeof RATE_LIMIT_ENDPOINTS)[number];
 
 /**
  * Reject record keys outside a known set.
  *
- * `z.record(z.string(), …)` accepts any key, and the merge step in
- * `buildConfig` then drops keys it does not recognise. A misspelled trust level
- * or endpoint therefore used to load "successfully" while silently applying the
- * defaults the operator meant to override. (A keyed `z.record` is not usable
- * here: zod 4 makes an enum-keyed record exhaustive, which would force every
- * key to be present.)
+ * `z.record(z.string(), …)` accepts any key and `buildConfig` drops keys it does not
+ * recognise, so a misspelled trust level or endpoint would silently apply the defaults.
+ * (An enum-keyed `z.record` is exhaustive in zod 4, forcing every key to be present.)
  */
 const rejectUnknownKeys = (allowedKeys: readonly string[], label: string) => (value: object, ctx: z.RefinementCtx) => {
   for (const key of Object.keys(value)) {
@@ -177,11 +172,16 @@ const yamlConfigSchema = z
       .strict()
       .optional(),
     account: z.object({ deletionGracePeriodDays: z.number().int().positive().optional() }).strict().optional(),
+    // At least five heartbeat intervals, so one slow write cannot expire a live job.
+    ingest: z
+      .object({ leaseMinutes: z.number().int().min(5).optional() })
+      .strict()
+      .optional(),
   })
   .strict();
 
 // ---------------------------------------------------------------------------
-// Default values (extracted from current constants files)
+// Default values
 // ---------------------------------------------------------------------------
 
 const DEFAULT_RATE_LIMITS = {
@@ -506,7 +506,7 @@ const DEFAULT_BATCH_SIZES = {
 
 const DEFAULT_CACHE = {
   urlFetch: {
-    // eslint-disable-next-line sonarjs/publicly-writable-directories -- configurable default, overridden in production
+    // oxlint-disable-next-line sonarjs/publicly-writable-directories -- configurable default, overridden in production
     dir: "/tmp/url-fetch-cache",
     maxSizeBytes: 104_857_600,
     defaultTtlSeconds: 3600,
@@ -516,6 +516,8 @@ const DEFAULT_CACHE = {
 };
 
 const DEFAULT_ACCOUNT = { deletionGracePeriodDays: 30 };
+
+const DEFAULT_INGEST = { leaseMinutes: 15 };
 
 const DEFAULT_REVIEW_THRESHOLDS = {
   highDuplicateRate: 0.8,
@@ -548,6 +550,11 @@ export interface AccountConfig {
   deletionGracePeriodDays: number;
 }
 
+export interface IngestConfig {
+  /** A running ingest job without a heartbeat for this long counts as abandoned. */
+  leaseMinutes: number;
+}
+
 export interface AppConfig {
   rateLimits: Record<RateLimitName, RateLimitConfig>;
   quotas: Record<number, UserQuotasConfig>;
@@ -555,6 +562,7 @@ export interface AppConfig {
   batchSizes: BatchSizesConfig;
   cache: CacheConfig;
   account: AccountConfig;
+  ingest: IngestConfig;
   reviewThresholds: ReviewThresholdsConfig;
 }
 
@@ -725,10 +733,12 @@ const buildConfig = (yamlConfig: Record<string, unknown>): AppConfig => {
     ? { ...DEFAULT_ACCOUNT, ...(yamlConfig.account as Partial<AccountConfig>) }
     : { ...DEFAULT_ACCOUNT };
 
+  const ingest = { ...DEFAULT_INGEST, ...(yamlConfig.ingest as Partial<IngestConfig> | undefined) };
+
   // Review thresholds: YAML > default
   const reviewThresholds = buildReviewThresholds(yamlConfig);
 
-  return { rateLimits: rateLimits, quotas, trustLevelRateLimits, batchSizes, cache, account, reviewThresholds };
+  return { rateLimits: rateLimits, quotas, trustLevelRateLimits, batchSizes, cache, account, ingest, reviewThresholds };
 };
 
 let _config: AppConfig | null = null;

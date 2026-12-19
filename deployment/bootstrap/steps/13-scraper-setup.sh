@@ -5,33 +5,17 @@
 
 # Rootless Podman can wedge instead of failing: it blocks in a futex wait
 # after opening its sqlite backend and never returns, turning any invocation
-# into a silent bootstrap hang. Observed here at 47 minutes with no output,
-# with the run otherwise healthy — so the cap below is the load-bearing part.
-# Every call goes through common.sh's podman_as, which bounds the call and pins
-# XDG_RUNTIME_DIR, since sudo does not carry it over.
-#
-# The timeout is what guarantees the bootstrap makes progress. The runtime dir
-# handling in configure_rootless is hardening around the same area, not a
-# proven cure — the underlying wedge was not fully root-caused.
-# Podman's runtime state (runroot), and the reason the runner could never start
-# a container: the unit paired this with ProtectHome=yes, which mounts an empty
-# read-only tmpfs over /run/user just as it does over /home and /root. Verified
-# inside the running service's namespace -- /run/user was mode d--------- and
-# empty. Podman fell back to $HOME/rundir, read-only under ProtectSystem=strict,
-# and every run died with
-#   mkdir /opt/timetiles-src/deployment/rundir/libpod: no such file or directory
-# while systemctl reported the unit active.
-#
-# The fix is to expose this path to the unit (ProtectHome=tmpfs + BindPaths),
-# not to move podman somewhere logind-independent. That was tried: a runroot
-# under /run created by tmpfiles works for starting containers but loses the
-# systemd user session, and rootless podman needs that session's cgroup
-# delegation to apply a limit. `podman run --memory 512m` -- which the runner
-# always passes -- then fails with
-#   rootless needs no limits + no cgrouppath when no permission is granted
-# Delegate=yes on the unit does not help; podman still resolves its cgroup
-# under system.slice rather than the delegated subtree. So logind is not
-# avoidable here, only orderable: lingering below, plus After=user@$uid.
+# into a silent bootstrap hang. Every call therefore goes through common.sh's
+# podman_as, which bounds the call and pins XDG_RUNTIME_DIR (sudo drops it).
+# The timeout is the load-bearing part; the runtime dir handling in
+# configure_rootless is hardening, not a proven cure.
+
+# Podman's runtime state (runroot). ProtectHome=yes would hide /run/user under an
+# empty tmpfs, so the unit uses ProtectHome=tmpfs + BindPaths for this path.
+# A logind-independent runroot is no alternative: rootless podman needs the
+# systemd user session's cgroup delegation to apply the runner's --memory limit
+# (Delegate=yes on the unit does not help). So logind is not avoidable, only
+# orderable: lingering below, plus After=user@$uid.
 runtime_dir_for() {
     echo "/run/user/$(id -u "$1")"
 }
@@ -41,15 +25,9 @@ runtime_dir_for() {
 # ProtectSystem=strict makes the whole tree read-only, so the unit grants this
 # one directory back through ReadWritePaths.
 #
-# Relocating it instead, via XDG_DATA_HOME or a storage.conf graphroot, was
-# tried and reverted: it splits podman's network handling. `network create` and
-# `network ls` follow the moved graphroot while `podman run --network` keeps
-# looking at the default, so a network created seconds earlier comes back as
-#   unable to find network with name or ID scraper-sandbox: network not found
-# Reproduced with a freshly created network, and confirmed against a control run
-# on the default graphroot, which works. Keeping the store where podman expects
-# it is the cheaper half of the trade: the directory is gitignored, so the only
-# real objection to its location was tidiness.
+# Do not relocate it via XDG_DATA_HOME or a storage.conf graphroot: that splits
+# podman's network handling (`network create` follows the moved graphroot while
+# `podman run --network` keeps the default), so the sandbox network is "not found".
 SCRAPER_IMAGE_STORE_SUBDIR=".local/share/containers"
 
 # Work area for scraper checkouts and outputs. Under /tmp, which is cleared on
@@ -57,6 +35,22 @@ SCRAPER_IMAGE_STORE_SUBDIR=".local/share/containers"
 # ReadWritePaths without a leading dash, so a missing one keeps the unit from
 # starting at all.
 SCRAPER_WORK_DIR="/tmp/timescrape"
+
+# Per-run checkouts and the containers' /output binds, on a size-capped tmpfs: a
+# bind mount has no quota, so this cap is what keeps a scraper off the host disk.
+SCRAPER_RUNS_DIR="$SCRAPER_WORK_DIR/runs"
+# The systemd-escaped form of SCRAPER_RUNS_DIR, which a mount unit's name must be.
+SCRAPER_RUNS_MOUNT_UNIT="tmp-timescrape-runs.mount"
+# Default runner limits need about 3 runs x (50 MB pack + 50 MB checkout + 50 MB output);
+# raise it with SCRAPER_MAX_CONCURRENT or the size limits. Unwritten space costs no memory.
+SCRAPER_RUNS_TMPFS_SIZE="1G"
+
+# The release in the env file is the one `timetiles update` deploys; bootstrap config only seeds a host.
+release_version() {
+    local version
+    version="$(env_get "$1/.env.production" TIMETILES_VERSION 2>/dev/null)" || version=""
+    printf '%s' "${version:-${TIMETILES_VERSION:-latest}}"
+}
 
 run_step() {
     if [[ "${SKIP_SCRAPER:-true}" == "true" ]]; then
@@ -66,7 +60,8 @@ run_step() {
 
     local install_dir="${INSTALL_DIR:-/opt/timetiles}"
     local user="${APP_USER:-timetiles}"
-    local version="${TIMETILES_VERSION:-latest}"
+    local version
+    version="$(release_version "$install_dir")"
 
     install_nodejs
     install_podman
@@ -151,15 +146,23 @@ configure_rootless() {
     # The directories podman and the runner write to, recreated at every boot.
     # The work dir is under /tmp, which is cleared on reboot, and it appears in
     # the unit's ReadWritePaths without a leading dash — a dash would let the
-    # unit start and then fail to write, which is exactly how the runtime-dir
-    # bug stayed hidden. /run/user/$uid is deliberately NOT listed here: it
-    # belongs to logind, and the unit orders itself after user@$uid instead.
+    # unit start and then fail to write. /run/user/$uid is deliberately NOT
+    # listed: it belongs to logind, and the unit orders itself after user@$uid.
     cat > /etc/tmpfiles.d/timetiles-scraper.conf << EOF
 # Work area for the TimeScrape runner, recreated after /tmp is cleared.
 d $SCRAPER_WORK_DIR 0700 $user $user -
 EOF
     systemd-tmpfiles --create /etc/tmpfiles.d/timetiles-scraper.conf
     print_info "Created scraper work directory"
+
+    # Mounted before ensure_podman_run_root starts podman's pause process, so its
+    # namespace sees the tmpfs. reload remounts an active unit with the new options.
+    runs_mount_unit "$user" > "/etc/systemd/system/$SCRAPER_RUNS_MOUNT_UNIT"
+    systemctl daemon-reload
+    if ! systemctl enable "$SCRAPER_RUNS_MOUNT_UNIT" || ! systemctl reload-or-restart "$SCRAPER_RUNS_MOUNT_UNIT"; then
+        die "Could not mount the scraper run area at $SCRAPER_RUNS_DIR"
+    fi
+    print_info "Mounted $SCRAPER_RUNS_TMPFS_SIZE tmpfs for scraper runs at $SCRAPER_RUNS_DIR"
 
     # The image store is a plain directory under the user's home, but it has to
     # exist before the unit starts: it is a ReadWritePath without a leading dash,
@@ -176,6 +179,25 @@ EOF
 
     ensure_podman_run_root "$user"
     print_success "Rootless Podman configured for $user"
+}
+
+# The size-capped tmpfs for SCRAPER_RUNS_DIR as a mount unit. Usage: runs_mount_unit <user>
+runs_mount_unit() {
+    local user="$1"
+
+    cat << EOF
+[Unit]
+Description=TimeScrape run work area (size-capped)
+
+[Mount]
+What=tmpfs
+Where=$SCRAPER_RUNS_DIR
+Type=tmpfs
+Options=size=$SCRAPER_RUNS_TMPFS_SIZE,mode=0700,uid=$(id -u "$user"),gid=$(id -g "$user"),nosuid,nodev
+
+[Install]
+WantedBy=multi-user.target
+EOF
 }
 
 # The app user's containers.conf. Usage: podman_containers_conf <install_dir>
@@ -269,16 +291,32 @@ create_sandbox_network() {
     apply_sandbox_egress_rules "$user"
 }
 
+# Whether ufw is installed and enforcing. LC_ALL=C because ufw translates its status line.
+ufw_is_active() {
+    local status
+    command -v ufw &>/dev/null || return 1
+    status="$(LC_ALL=C ufw status 2>/dev/null)" || return 1
+    [[ "${status%%$'\n'*}" == "Status: active" ]]
+}
+
 # Rootless containers reach the host as slirp4netns sockets owned by the app
 # user, crossing OUTPUT and never FORWARD, so the fence matches that uid.
 apply_sandbox_egress_rules() {
     local user="$1"
     local uid destination
 
-    if ! command -v ufw &>/dev/null; then
-        print_warning "ufw not installed — scraper egress is UNFILTERED"
-        print_warning "  A scraper can reach every host the server can reach"
-        return 0
+    # SKIP_FIREWALL=true is the operator's statement that the host firewall is managed
+    # elsewhere; without it, scrapers must not start on an unfenced host.
+    if ! ufw_is_active; then
+        if [[ "${SKIP_FIREWALL:-false}" == "true" ]]; then
+            print_warning "ufw is not active and SKIP_FIREWALL=true: scraper egress is not filtered here"
+            print_warning "  Block uid $(id -u "$user") from private and link-local destinations in your own firewall"
+            return 0
+        fi
+        print_error "ufw is not installed or not active, so scraper egress cannot be fenced"
+        print_info "Without the fence a scraper can reach every host the server can reach."
+        print_info "Run step 03-firewall, or set SKIP_FIREWALL=true if the firewall is managed externally."
+        die "Scraper egress firewall unavailable"
     fi
 
     print_step "Restricting scraper egress to public destinations..."
@@ -308,7 +346,6 @@ apply_sandbox_egress_rules() {
     done
     ufw route delete allow from "$SCRAPER_SANDBOX_SUBNET" >/dev/null
 
-    # ufw loads before.rules at boot; while inactive, reload is a no-op.
     ufw reload >/dev/null || die "ufw rejected the scraper egress rules"
 
     print_success "Scraper egress restricted (public destinations only)"
@@ -416,18 +453,13 @@ install_runner() {
     # apps/timescrape/Dockerfile starts with `turbo prune timescrape --docker`,
     # which needs the monorepo ROOT (package.json, pnpm-workspace.yaml,
     # pnpm-lock.yaml, turbo.json) plus the workspace packages timescrape
-    # depends on -- it takes workspace:* deps on @timetiles/eslint-config and
-    # @timetiles/typescript-config. A bootstrapped host has none of that:
-    # step 05 sparse-checks-out only deployment/, apps/web/config/ and
-    # apps/timescrape/, so `docker build "$src_dir"` sends a context with an
-    # app and no workspace around it and prune fails deep inside the build
-    # with an error that says nothing about sparse checkout.
+    # depends on through workspace:* deps. A bootstrapped host has none of
+    # that (see step 05's sparse checkout), so prune would fail deep inside
+    # the build with an error that says nothing about sparse checkout.
     #
     # A full checkout (the VM harness rsyncs one to /opt/timetiles-src) passes
-    # this check and builds normally. Widening the sparse checkout was the
-    # alternative and was rejected: it would have to track which packages
-    # timescrape's dependency graph pulls in and stay correct as that changes,
-    # to rescue a path that only runs when the registry is unreachable.
+    # this check and builds normally. The sparse checkout is not widened for a
+    # path that only runs when the registry is unreachable.
     local build_context_ok=false
     if [[ -f "$src_dir/apps/timescrape/Dockerfile" ]] \
         && [[ -f "$src_dir/pnpm-workspace.yaml" ]] \
@@ -436,12 +468,9 @@ install_runner() {
         build_context_ok=true
     fi
 
-    # SCRAPER_LOCAL_BUILD forces strategy 2. Without it the registry pull always
-    # wins, so a checkout's runner source is never what gets installed -- which
-    # made the VM harness verify published runner code against working-tree
-    # deployment code, and let a packaging bug in this app's Dockerfile survive a
-    # green run. Strategy 1 stays the default: a normal host has no reason to
-    # spend a monorepo build on something it can pull.
+    # SCRAPER_LOCAL_BUILD forces strategy 2, so the VM harness can install the
+    # checkout's runner source instead of the published one. Strategy 1 stays the
+    # default: a normal host has no reason to build what it can pull.
     if [[ "${SCRAPER_LOCAL_BUILD:-false}" == "true" ]]; then
         if [[ "$build_context_ok" != "true" ]]; then
             die_incomplete_monorepo "$src_dir" "SCRAPER_LOCAL_BUILD=true was requested"
@@ -490,19 +519,12 @@ enable_scraper_url() {
     # This was deferred from step 06 to avoid the web app health check
     # returning 503 during step 07 (before the runner is installed).
     local runner_url="http://host.docker.internal:${SCRAPER_RUNNER_PORT}"
-    if grep -q "^SCRAPER_RUNNER_URL=" "$env_file" 2>/dev/null; then
-        sed -i "s|^SCRAPER_RUNNER_URL=.*|SCRAPER_RUNNER_URL=$runner_url|" "$env_file"
-    else
-        echo "SCRAPER_RUNNER_URL=$runner_url" >> "$env_file"
-    fi
+    env_set "$env_file" SCRAPER_RUNNER_URL "$runner_url"
 
-    # Restart the whole stack so the new env var reaches every service.
-    #
-    # Not just web, despite what this used to say: worker-ingest is the process
-    # that actually calls the runner (the scraper runs as the `scraper-ingest`
-    # workflow on the "ingest" queue), and web only reads the value to report
-    # runner health. Naming one container here sent anyone debugging a failed
-    # scraper run to the wrong logs.
+    # Restart the whole stack so the new env var reaches every service:
+    # worker-ingest is the process that actually calls the runner (the
+    # `scraper-ingest` workflow on the "ingest" queue), and web only reads the
+    # value to report runner health.
     #
     # Writing the file is not the same as applying it: a running container keeps
     # the environment it started with. If the restart fails, the worker never
@@ -543,6 +565,10 @@ Documentation=https://github.com/jfilter/timetiles/blob/main/apps/timescrape/doc
 # and the unit fails to start — loudly, which is the point.
 After=network-online.target timetiles.service user@$(id -u "$user").service
 Wants=network-online.target user@$(id -u "$user").service
+# Named rather than RequiresMountsFor=, which a missing mount unit satisfies silently;
+# without the capped tmpfs, run output would land on the host disk with no limit.
+Requires=$SCRAPER_RUNS_MOUNT_UNIT
+After=$SCRAPER_RUNS_MOUNT_UNIT
 
 [Service]
 Type=simple
@@ -567,10 +593,8 @@ SyslogIdentifier=timescrape-runner
 # namespace through the setuid newuidmap/newgidmap, which it would neuter.
 ProtectSystem=strict
 # No leading dashes. A dash makes systemd skip a missing path, and under
-# ProtectSystem=strict the result is a unit that starts and then cannot write
-# where podman needs to -- which is how every scraper run came to fail while
-# systemctl reported the service active and healthy. Without the dash a missing
-# directory stops the unit, which is the failure anyone would actually notice.
+# ProtectSystem=strict the result is a unit that reports active but cannot write
+# where podman needs to. Without the dash a missing directory stops the unit.
 ReadWritePaths=$SCRAPER_WORK_DIR $install_dir/scraper-runner /var/log/timetiles $(runtime_dir_for "$user") $install_dir/$SCRAPER_IMAGE_STORE_SUBDIR
 # tmpfs rather than yes, plus an explicit bind of the runtime dir. ProtectHome=yes
 # covers /home, /root AND /run/user, and hiding the last one is what left podman
@@ -662,10 +686,7 @@ verify_runner_health() {
 # The loopback check above proves the process is serving; it says nothing about
 # the path that actually carries scraper runs. Those originate in the
 # worker-ingest container and cross the docker bridge into the host's INPUT
-# chain, where the firewall governs them. A loopback-only check passed happily
-# on a host where every single scraper run failed with a connection timeout,
-# which is exactly the gap allow_runner_ingress closes -- so verify the closed
-# gap here rather than trusting it.
+# chain, where the firewall governs them -- verify allow_runner_ingress worked.
 #
 # wget is BusyBox's, from the node:*-alpine base the app image uses.
 verify_runner_reachable_from_worker() {

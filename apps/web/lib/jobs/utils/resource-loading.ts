@@ -9,18 +9,23 @@
  * @module
  * @category Jobs/Utils
  */
-import type { Payload } from "payload";
+import { eq } from "@payloadcms/db-postgres/drizzle";
+import type { Payload, PayloadRequest } from "payload";
+import { commitTransaction, createLocalReq, initTransaction, killTransaction } from "payload";
 
 import { COLLECTION_NAMES, PROCESSING_STAGE, type ProcessingStage } from "@/lib/constants/ingest-constants";
+import { getTransactionAwareDrizzle } from "@/lib/database/drizzle-transaction";
 import { cleanupSidecarFiles } from "@/lib/ingest/file-readers";
 import { readDuplicateStrategy } from "@/lib/ingest/import-quota";
 import { getIngestFilePath } from "@/lib/ingest/upload-path";
-import { logError } from "@/lib/logger";
+import { logError, logger } from "@/lib/logger";
 import { isRecord } from "@/lib/utils/is-record";
+import { ingest_jobs } from "@/payload-generated-schema";
 import type { Dataset, IngestFile, IngestJob } from "@/payload-types";
 
 import type { ConfigSnapshot } from "../handlers/dataset-detection/catalog-dataset-helpers";
-import type { TaskCallbackArgs } from "./job-context";
+import { isFinalAttempt, type TaskCallbackArgs } from "./job-context";
+import { reconcileAfterJobTransition } from "./reconcile-run";
 
 /**
  * Read a job config snapshot from JSON storage.
@@ -177,6 +182,57 @@ export const extractIngestJobId = (args: TaskCallbackArgs): string | number | nu
   return ingestJobId;
 };
 
+/** The IngestJob generation a task was started for, or undefined when its input has none. */
+export const extractTaskGeneration = (args: Pick<TaskCallbackArgs, "input">): number | undefined => {
+  const generation = (args.input as Record<string, unknown> | undefined)?.generation;
+  return typeof generation === "number" ? generation : undefined;
+};
+
+/** True when the IngestJob moved past the generation a task was started for. */
+export const isSupersededGeneration = async (
+  payload: Payload,
+  ingestJobId: string | number,
+  generation: number | undefined
+): Promise<boolean> => {
+  if (generation === undefined) return false;
+  const job = await payload.findByID({ collection: COLLECTION_NAMES.INGEST_JOBS, id: ingestJobId, depth: 0 });
+  return Number(job.generation ?? 0) !== generation;
+};
+
+/**
+ * Run a task's late write with the IngestJob row locked, only while the job is still at
+ * the task's generation. Approval, retry and reset lock the same row. Returns whether it ran.
+ */
+export const writeAtGeneration = async (
+  payload: Payload,
+  ingestJobId: string | number,
+  generation: number | undefined,
+  write: (req?: PayloadRequest) => Promise<void>
+): Promise<boolean> => {
+  // A task queued without a generation has nothing to compare against.
+  if (generation === undefined) {
+    await write();
+    return true;
+  }
+  const req = await createLocalReq({}, payload);
+  if (!(await initTransaction(req))) throw new Error("A generation-checked write requires a database transaction");
+  try {
+    const db = await getTransactionAwareDrizzle(payload, req);
+    const [row] = (await db
+      .select({ generation: ingest_jobs.generation })
+      .from(ingest_jobs)
+      .where(eq(ingest_jobs.id, Number(ingestJobId)))
+      .for("update")) as Array<{ generation: number | string | null }>;
+    const current = row !== undefined && Number(row.generation ?? 0) === generation;
+    if (current) await write(req);
+    await commitTransaction(req);
+    return current;
+  } catch (error) {
+    await killTransaction(req);
+    throw error;
+  }
+};
+
 /**
  * Extract an error message from a job error value.
  *
@@ -191,24 +247,35 @@ const extractErrorMessage = (error: unknown): string => {
 /**
  * Factory for standard onFail callbacks that mark an ingest job as FAILED.
  *
- * Covers the common pattern shared by 6 of 7 ingest job handlers
- * (all except dataset-detection which updates INGEST_FILES instead).
+ * Shared by the ingest job handlers except dataset-detection, which updates
+ * INGEST_FILES instead.
  *
  * @param context - Error context string identifying the handler (e.g. "schema-detection")
+ * @param options.retries - The task's `retries` setting; earlier attempts leave the job untouched.
  * @param options.beforeFail - Optional async callback invoked before marking the job as failed.
  *   Runs in a separate try/catch so cleanup failures don't prevent the status update.
  */
 export const createStandardOnFail = (
   context: string,
-  options?: { beforeFail?: (payload: Payload, ingestJobId: string | number) => Promise<void> }
+  options: {
+    retries: number;
+    beforeFail?: (payload: Payload, ingestJobId: string | number, generation: number | undefined) => Promise<void>;
+  }
 ): ((args: TaskCallbackArgs) => Promise<void>) => {
   return async (args: TaskCallbackArgs) => {
+    if (!isFinalAttempt(args, options.retries)) return;
     const ingestJobId = extractIngestJobId(args);
     if (ingestJobId == null) return;
+    const generation = extractTaskGeneration(args);
+    // A superseded task must neither roll back nor fail the newer generation's work.
+    if (await isSupersededGeneration(args.req.payload, ingestJobId, generation)) {
+      logger.info({ context, ingestJobId }, "onFail of a superseded task generation, nothing to do");
+      return;
+    }
 
-    if (options?.beforeFail) {
+    if (options.beforeFail) {
       try {
-        await options.beforeFail(args.req.payload, ingestJobId);
+        await options.beforeFail(args.req.payload, ingestJobId, generation);
       } catch (error) {
         // Best-effort pre-fail cleanup — don't mask the status update, but log for visibility
         logError(error, "beforeFail cleanup failed in onFail", { context, ingestJobId });
@@ -216,16 +283,57 @@ export const createStandardOnFail = (
     }
 
     try {
-      await args.req.payload.update({
-        collection: COLLECTION_NAMES.INGEST_JOBS,
-        id: ingestJobId,
-        data: { stage: PROCESSING_STAGE.FAILED, errorLog: { lastError: extractErrorMessage(args.job.error), context } },
+      // Payload calls onFail before it stores the error; recordTaskError has persisted the message.
+      // The rollback may have waited for the dataset lease while the generation moved on.
+      const failed = await writeAtGeneration(args.req.payload, ingestJobId, generation, async (req) => {
+        const current = await args.req.payload.findByID({
+          collection: COLLECTION_NAMES.INGEST_JOBS,
+          id: ingestJobId,
+          depth: 0,
+          req,
+        });
+        const recorded = isRecord(current.errorLog) ? current.errorLog.lastError : undefined;
+        const lastError = typeof recorded === "string" ? recorded : extractErrorMessage(args.job.error);
+        await args.req.payload.update({
+          collection: COLLECTION_NAMES.INGEST_JOBS,
+          id: ingestJobId,
+          data: { stage: PROCESSING_STAGE.FAILED, errorLog: { lastError, context } },
+          req,
+        });
       });
+      if (!failed) return;
     } catch (error) {
       // Best-effort — don't throw in onFail, but log so silent failures are observable
       logError(error, "Failed to mark ingest job as failed in onFail", { context, ingestJobId });
+      return;
     }
+    // Payload calls onFail after the workflow's own finally has run, so settle the run here.
+    await reconcileAfterJobTransition(args.req.payload, ingestJobId);
   };
+};
+
+/**
+ * Store a failed task attempt's message on its IngestJob without changing the stage,
+ * so the final onFail can report it. Never throws.
+ */
+export const recordTaskError = async (
+  payload: Payload,
+  ingestJobId: string | number,
+  error: unknown,
+  generation?: number
+): Promise<void> => {
+  try {
+    await writeAtGeneration(payload, ingestJobId, generation, async (req) => {
+      await payload.update({
+        collection: COLLECTION_NAMES.INGEST_JOBS,
+        id: ingestJobId,
+        data: { errorLog: { lastError: extractErrorMessage(error) } },
+        req,
+      });
+    });
+  } catch (updateError) {
+    logError(updateError, "Failed to record task error on ingest job", { ingestJobId });
+  }
 };
 
 /**
@@ -252,21 +360,10 @@ export const setJobStage = async (payload: Payload, jobId: string | number, stag
 // ---------------------------------------------------------------------------
 // Duplicate accessors
 //
-// Each pipeline stage interprets the shared `job.duplicates` struct
-// differently. Two production bugs were caused by stages mis-using a single
-// overloaded helper (`extractDuplicateRows`):
-//
-//   - 13768faf "review high-duplicates only on internal duplicates" — the
-//     review gate counted external duplicates and tripped on every scheduled
-//     re-import of an unchanged URL.
-//   - da87dd49 "include external duplicates in schema detection samples" —
-//     schema detection filtered external duplicates out of the sample set,
-//     which left the schema empty on full-overlap re-imports and failed
-//     additive validation with every field marked "removed".
-//
-// The accessors below name each stage's intent at the call site so this class
-// of "wrong duplicate semantics" bug becomes a name mismatch instead of a
-// shared-shape footgun.
+// Each pipeline stage interprets the shared `job.duplicates` struct differently
+// (internal vs external duplicates, skip vs update strategy). The accessors below
+// name each stage's intent at the call site, so picking up another stage's
+// duplicate semantics becomes a visible name mismatch.
 // ---------------------------------------------------------------------------
 
 const isDuplicateEntry = (d: unknown): d is { rowNumber: number; existingEventId?: string | number } =>
@@ -279,8 +376,8 @@ const parseDuplicateArray = (arr: unknown): Array<{ rowNumber: number; existingE
  * Schema detection: skip internal duplicates only.
  *
  * External duplicates carry the dataset's existing schema and MUST be in the
- * sample set, otherwise re-imports of unchanged URLs produce empty schemas
- * (regression: da87dd49). The skip/update strategy is meaningful only at the
+ * sample set, otherwise re-imports of unchanged URLs produce empty schemas.
+ * The skip/update strategy is meaningful only at the
  * event-creation stage; here we ignore it.
  */
 export const getInternalDuplicateSkipSet = (job: IngestJob): Set<number> => {
@@ -338,8 +435,8 @@ export const getEventCreationDuplicates = (
  * Review gate: internal-only duplicate rate.
  *
  * External duplicates are expected on scheduled re-imports of unchanged URLs
- * — counting them would pause the schedule on every run (regression:
- * 13768faf). Returns the internal-unique row count and the total row count
+ * — counting them would pause the schedule on every run. Returns the
+ * internal-unique row count and the total row count
  * so callers can compute the duplicate rate themselves.
  *
  * `totalRows` and the count of internal duplicates are read from

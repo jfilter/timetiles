@@ -1,4 +1,4 @@
-/* eslint-disable sonarjs/no-hardcoded-ip -- trusted proxy CIDRs are intentional test fixtures */
+/* oxlint-disable sonarjs/no-hardcoded-ip -- trusted proxy CIDRs are intentional test fixtures */
 /**
  * Unit tests for rate limit trust-level parsing.
  *
@@ -58,7 +58,7 @@ describe("RateLimitService", () => {
     expect(unlimitedHourly).toBeDefined();
 
     // UNLIMITED users must have higher limits than the static fallback
-    // This catches the bug where endpoints use configName (static) instead of type (trust-level)
+    // Catches endpoints that use configName (static) instead of type (trust-level)
     expect(unlimitedHourly!.limit).toBeGreaterThan(staticHourly!.limit);
   });
 

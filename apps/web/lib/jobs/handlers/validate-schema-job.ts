@@ -41,7 +41,6 @@ import {
   handleSchemaModeFailure,
 } from "./validate-schema/validation-persistence";
 
-// Helper function to get schema from cached builder state
 const getSchemaFromCache = async (job: {
   schemaBuilderState?: unknown;
 }): Promise<{ schemaBuilder: ProgressiveSchemaBuilder; detectedSchema: Record<string, unknown> }> => {
@@ -53,7 +52,6 @@ const getSchemaFromCache = async (job: {
     throw new Error("Schema builder state not found. Schema detection stage must run first.");
   }
 
-  // Create schema builder from cached state
   const schemaBuilder = new ProgressiveSchemaBuilder(previousState);
 
   // Generate schema from cached state (no file reading needed)
@@ -64,7 +62,6 @@ const getSchemaFromCache = async (job: {
   return { schemaBuilder, detectedSchema };
 };
 
-// Helper function to get current schema
 const getCurrentSchema = async (payload: Payload, datasetId: number | string): Promise<Record<string, unknown>> => {
   const currentSchemaDoc = await payload.find({
     collection: COLLECTION_NAMES.DATASET_SCHEMAS,
@@ -77,9 +74,11 @@ const getCurrentSchema = async (payload: Payload, datasetId: number | string): P
   return typeof currentSchemaRaw === "object" && !Array.isArray(currentSchemaRaw) ? currentSchemaRaw : {};
 };
 
+const RETRIES = 1;
+
 export const validateSchemaJob = {
   slug: JOB_TYPES.VALIDATE_SCHEMA,
-  retries: 1,
+  retries: RETRIES,
   outputSchema: [
     { name: "needsReview", type: "checkbox" as const },
     { name: "requiresApproval", type: "checkbox" as const },
@@ -90,7 +89,7 @@ export const validateSchemaJob = {
     { name: "failureReason", type: "text" as const },
     { name: "reason", type: "text" as const },
   ],
-  onFail: createStandardOnFail("validate-schema"),
+  onFail: createStandardOnFail("validate-schema", { retries: RETRIES }),
   handler: async (context: JobHandlerContext) => {
     const { payload } = context.req;
     const input = (context.input ?? context.job?.input) as ValidateSchemaJobInput["input"];
@@ -138,13 +137,15 @@ export const validateSchemaJob = {
           schemaMode: processingOptions.schemaMode,
           reason: schemaModeResult.failureReason,
         });
-        return await handleSchemaModeFailure(payload, jobIdTyped, ingestJobId, schemaModeResult, {
+        const failure = await handleSchemaModeFailure(payload, jobIdTyped, ingestJobId, schemaModeResult, {
           detectedSchema,
           breakingChanges,
           newFields,
           transformSuggestions,
           isBreaking: comparison.isBreaking,
         });
+        await cleanupSidecarsForJob(payload, jobIdTyped);
+        return failure;
       }
 
       const requiresApproval = determineRequiresApproval(

@@ -23,7 +23,7 @@ import { interpretRows, planFromOps, readInterpretationPlan } from "@/lib/ingest
 import { planToFieldMappings } from "@/lib/ingest/plan-builder";
 import { ProgressTrackingService } from "@/lib/ingest/progress-tracking";
 import type { IngestGeocodingResultsMap } from "@/lib/ingest/types/geocoding";
-import { getIngestGeocodingCandidate } from "@/lib/ingest/types/geocoding";
+import { getIngestGeocodingCandidate, getIngestGeocodingResults } from "@/lib/ingest/types/geocoding";
 import type { DatasetInterpretationPlan } from "@/lib/ingest/types/interpretation";
 import { getIngestFilePath } from "@/lib/ingest/upload-path";
 import { createJobLogger, logError, logPerformance } from "@/lib/logger";
@@ -170,8 +170,20 @@ const PROGRESS_CHUNK_SIZE = 50;
 /** Concurrency level passed to batchGeocode (processes this many addresses in parallel). */
 const BATCH_CONCURRENCY = 10;
 
+/** Results of an earlier attempt for these locations, looked up with the same providers and bias. */
+const reusableResults = (job: IngestJob, locations: Set<string>, lookupKey: string): IngestGeocodingResultsMap => {
+  const reusable: IngestGeocodingResultsMap = {};
+  for (const [location, result] of Object.entries(getIngestGeocodingResults(job))) {
+    if (result.lookupKey === lookupKey && locations.has(location)) reusable[location] = result;
+  }
+  return reusable;
+};
+
 /**
  * Geocode unique locations in parallel using batchGeocode with progress tracking.
+ *
+ * Successful lookups are persisted after every chunk, so a retry reuses them
+ * instead of repeating paid requests.
  */
 const geocodeUniqueLocations = async (
   geocodingService: GeocodingService,
@@ -186,13 +198,15 @@ const geocodeUniqueLocations = async (
   failureCount: number;
   failures: GeocodingFailure[];
 }> => {
-  const results: IngestGeocodingResultsMap = {};
+  const lookupKey = await geocodingService.lookupSignature(bias);
+  const results = reusableResults(job, locations, lookupKey);
   const failures: GeocodingFailure[] = [];
-  let successCount = 0;
+  let successCount = Object.keys(results).length;
   let failureCount = 0;
-  let processed = 0;
+  let processed = successCount;
 
-  const allLocations = Array.from(locations);
+  const allLocations = Array.from(locations).filter((location) => !(location in results));
+  if (successCount > 0) logger.info("Reusing geocoding results of an earlier attempt", { reused: successCount });
 
   // Split into chunks for progress tracking granularity
   for (let i = 0; i < allLocations.length; i += PROGRESS_CHUNK_SIZE) {
@@ -219,12 +233,14 @@ const geocodeUniqueLocations = async (
           coordinates: { lat: resultOrError.latitude, lng: resultOrError.longitude },
           confidence: resultOrError.confidence ?? 0,
           formattedAddress: resultOrError.normalizedAddress,
+          lookupKey,
         };
         successCount++;
       }
     }
 
     processed += chunk.length;
+    await payload.update({ collection: COLLECTION_NAMES.INGEST_JOBS, id: job.id, data: { geocodingResults: results } });
 
     // Note: uses updateStageProgress (not updateAndCompleteBatch) because geocoding
     // tracks unique locations rather than file-row batches — there is no batch number.
@@ -280,8 +296,7 @@ const resolveCoordinateFields = (
     return { latitudeField, longitudeField };
   }
 
-  // First fallback: the job plan's latitude/longitude roles (replaces the former
-  // dataset.fieldMappingOverrides read).
+  // First fallback: the job plan's latitude/longitude roles.
   const roles = readInterpretationPlan(job)?.roles;
   ({ latitudeField, longitudeField } = fillCoordsFromConfig(
     { latitudePath: roles?.latitude ?? undefined, longitudePath: roles?.longitude ?? undefined },
@@ -290,12 +305,20 @@ const resolveCoordinateFields = (
   ));
 
   if ((!latitudeField || !longitudeField) && dataset != null && typeof dataset === "object") {
-    // Second fallback: dataset.geoFieldDetection (out of scope, unchanged).
+    // Second fallback: dataset.geoFieldDetection.
     const geo = (dataset as Record<string, unknown>).geoFieldDetection as Record<string, unknown> | null | undefined;
     ({ latitudeField, longitudeField } = fillCoordsFromConfig(geo, latitudeField, longitudeField));
   }
 
   return { latitudeField, longitudeField };
+};
+
+/** Skip the stage and drop results an earlier attempt persisted, so create-events cannot attach them. */
+const skipGeocoding = async (payload: Payload, job: IngestJob): Promise<void> => {
+  if (Object.keys(getIngestGeocodingResults(job)).length > 0) {
+    await payload.update({ collection: COLLECTION_NAMES.INGEST_JOBS, id: job.id, data: { geocodingResults: {} } });
+  }
+  await ProgressTrackingService.skipStage(payload, job.id, PROCESSING_STAGE.GEOCODE_BATCH);
 };
 
 const prepareGeocodingLocations = async (
@@ -320,7 +343,7 @@ const prepareGeocodingLocations = async (
   // Skip if neither location field nor location name field detected
   if (!geocodingCandidate?.locationField && !geocodingCandidate?.locationNameField) {
     logger.info("No location field detected, moving to event creation");
-    await ProgressTrackingService.skipStage(payload, ingestJobId, PROCESSING_STAGE.GEOCODE_BATCH);
+    await skipGeocoding(payload, job);
     return { skipped: true };
   }
 
@@ -364,7 +387,7 @@ const prepareGeocodingLocations = async (
         ? "All rows have valid source coordinates, skipping geocoding"
         : "No locations to geocode, skipping";
     logger.info(reason, { totalRows, skippedWithCoords });
-    await ProgressTrackingService.skipStage(payload, ingestJobId, PROCESSING_STAGE.GEOCODE_BATCH);
+    await skipGeocoding(payload, job);
     return { skipped: true, skippedWithCoords };
   }
 
@@ -379,7 +402,7 @@ const prepareGeocodingLocations = async (
       totalRows,
       uniqueLocations: uniqueLocations.size,
     });
-    await ProgressTrackingService.skipStage(payload, ingestJobId, PROCESSING_STAGE.GEOCODE_BATCH);
+    await skipGeocoding(payload, job);
     return { skipped: true, skippedWithCoords };
   }
 
@@ -445,9 +468,11 @@ const checkGeocodingReview = async (
   return { needsReview: false };
 };
 
+const RETRIES = 3;
+
 export const geocodeBatchJob = {
   slug: JOB_TYPES.GEOCODE_BATCH,
-  retries: 3,
+  retries: RETRIES,
   outputSchema: [
     { name: "geocoded", type: "number" as const },
     { name: "failed", type: "number" as const },
@@ -459,7 +484,7 @@ export const geocodeBatchJob = {
   // Note: onFail does NOT fire when tasks run inside workflow handlers with Promise.allSettled.
   // Failure marking is handled by processSheets instead. This callback is kept for
   // standalone task execution (outside workflows).
-  onFail: createStandardOnFail("geocode-batch"),
+  onFail: createStandardOnFail("geocode-batch", { retries: RETRIES }),
 
   handler: async (context: JobHandlerContext): Promise<{ output: Record<string, unknown> }> => {
     const { payload } = context.req;
@@ -499,7 +524,6 @@ export const geocodeBatchJob = {
       const processingOptions = (ingestFile.processingOptions as Record<string, unknown> | null) ?? {};
       const geocodingBias = processingOptions.geocodingBias as GeocodingBias | undefined;
 
-      // Geocode unique locations
       const { results, successCount, failureCount, failures } = await geocodeUniqueLocations(
         geocodingService,
         payload,

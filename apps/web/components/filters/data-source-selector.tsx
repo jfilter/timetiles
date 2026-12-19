@@ -168,7 +168,6 @@ const CatalogGroupHeader = ({
   return (
     <div className="flex items-start gap-2 py-1">
       <Checkbox
-        // eslint-disable-next-line i18next/no-literal-string -- Radix Checkbox prop value
         checked={{ all: true, some: "indeterminate" as const, none: false }[checkState]}
         onCheckedChange={onToggleCheck}
         aria-label={t(checkState === "none" ? "selectAllInCatalog" : "deselectAllInCatalog", {
@@ -286,7 +285,7 @@ const CatalogGroupSection = ({
   };
 
   const handleToggleExpand = () => {
-    setManualExpanded(isExpanded ? false : true);
+    setManualExpanded(!isExpanded);
   };
 
   // Collapse threshold for datasets within a group
@@ -355,10 +354,8 @@ export const DataSourceSelector = ({ eventCountsByCatalog, eventCountsByDataset 
   // Auth state for ownership grouping
   const { isAuthenticated } = useAuthState();
 
-  // Fetch lightweight catalog/dataset data
   const { data: dataSources } = useDataSourcesQuery();
 
-  // Group datasets by catalog
   const catalogGroups = groupDatasetsByCatalog(
     dataSources?.datasets ?? [],
     dataSources?.catalogs ?? [],
@@ -368,7 +365,6 @@ export const DataSourceSelector = ({ eventCountsByCatalog, eventCountsByDataset 
     eventCountsByDataset
   );
 
-  // Split into owned vs public
   const { owned, public: publicGroups } = groupCatalogs(catalogGroups);
   const showGrouping = isAuthenticated && owned.length > 0;
 

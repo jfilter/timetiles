@@ -109,9 +109,10 @@ jobs:
 
       - name: Pull image by digest and tag locally
         run: |
-          DIGEST=$(ls /tmp/digests | head -1)
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${DIGEST}
-          docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${DIGEST} timetiles-test:ci
+          digests=(/tmp/digests/*)
+          REF="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${digests[0]##*/}"
+          docker pull "$REF"
+          docker tag "$REF" timetiles-test:ci
 
       - name: Install bats
         run: sudo apt-get update && sudo apt-get install -y bats
@@ -247,9 +248,11 @@ jobs:
       - name: Generate ephemeral test secrets
         id: secrets
         run: |
-          echo "payload_secret=$(openssl rand -base64 32 | tr -d '/+=')" >> "$GITHUB_OUTPUT"
-          echo "db_password=$(openssl rand -base64 32 | tr -d '/+=')" >> "$GITHUB_OUTPUT"
-          echo "scraper_key=$(openssl rand -hex 20)" >> "$GITHUB_OUTPUT"
+          {
+            echo "payload_secret=$(openssl rand -base64 32 | tr -d '/+=')"
+            echo "db_password=$(openssl rand -base64 32 | tr -d '/+=')"
+            echo "scraper_key=$(openssl rand -hex 20)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Smoke test main image
         env:
@@ -259,11 +262,10 @@ jobs:
           DB_PASSWORD: ${{ steps.secrets.outputs.db_password }}
         working-directory: deployment
         run: |
-          # Drive the smoke test from the production compose file. Standalone
-          # `docker run` for postgres drifts from prod (no shm_size, no
-          # EXTRA_CONF tuning, divergent healthcheck flags) and the kartoza
-          # init dance has been making the standalone postgres flaky for
-          # months. Compose is the same path operators run.
+          # Drive the smoke test from the production compose file: a standalone
+          # `docker run` for postgres drifts from prod (no shm_size, no EXTRA_CONF
+          # tuning, divergent healthcheck flags) and is flaky during kartoza's
+          # init. Compose is the same path operators run.
 
           cat > .env.production <<EOF
           COMPOSE_PROJECT_NAME=timetiles
@@ -342,7 +344,7 @@ jobs:
           # The image only ships the runner the host extracts; without the host's
           # podman /health must answer 503 and name the missing runtime.
           echo "==> Checking scraper health reports the missing runtime..."
-          for attempt in {1..15}; do
+          for _ in {1..15}; do
             CODE=$(curl -s -o /tmp/scraper-health.json -w '%{http_code}' --max-time 5 http://localhost:4000/health || true)
             [[ "$CODE" != "000" ]] && break
             sleep 2
@@ -367,6 +369,7 @@ jobs:
           docker run -d --name allinone-test -p 8080:80 \
             -e POSTGRES_PASSWORD="${DB_PASSWORD}" \
             -e PAYLOAD_SECRET="${PAYLOAD_SECRET}" \
+            -e EMAIL_DISABLED=true \
             "${IMAGE}:${VERSION}-allinone"
 
           echo "==> Checking all-in-one health (includes DB init)..."
@@ -423,8 +426,7 @@ jobs:
             fi
           done
 
-          # A missing arm64 manifest previously only printed a WARNING, so this
-          # step could not fail the job and arm64 regressions shipped unnoticed.
+          # A missing arm64 manifest fails the job so arm64 regressions cannot ship.
           if [ -n "$MISSING" ]; then
             echo "ERROR: arm64 manifest missing for:$MISSING"
             exit 1

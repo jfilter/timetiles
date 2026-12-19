@@ -40,14 +40,10 @@ export const assertSecurityAssets = (): void => {
 /**
  * Grace period podman waits between SIGTERM and SIGKILL when stopping a run.
  *
- * This is deliberately a small fixed value and NOT the run's own timeout.
- * `--stop-timeout` is the shutdown grace period, not a run budget: setting it
- * to `timeoutSecs` (up to 3600s via the API's `timeout_secs` max) meant every
- * `podman stop` for a timed-out container waited up to an hour for SIGTERM to
- * be honoured. The runner's own client timeouts are far shorter, so they killed
- * the podman *client* first and left the container running — the timeout could
- * never actually terminate anything. Callers must size their client timeout
- * above this value; see `forceKillContainer` in services/runner.ts.
+ * Deliberately a small fixed value and NOT the run's own timeout (up to 3600s):
+ * a longer grace would outlast the runner's client timeouts, which then kill
+ * the podman *client* and leave the container running. Callers must size their
+ * client timeout above this value; see `forceKillContainer` in services/runner.ts.
  */
 export const CONTAINER_STOP_GRACE_SECS = 10;
 
@@ -109,16 +105,12 @@ export const buildPodmanArgs = (config: ContainerConfig): string[] => {
     // the runner creates the directory itself -- but running the runner under
     // a primary group it does not own would make the chown fail with EPERM.
     //
-    // SIZE: a bind mount carries no kernel-level quota, and podman's
-    // `--storage-opt size=` applies only to the container's own writable layer,
-    // never to a bind. A scraper can therefore write until the runner host's
-    // disk is full. SCRAPER_MAX_OUTPUT_SIZE_MB alone cannot prevent that: it is
-    // read in `collectOutput`, AFTER the container has exited and the bytes are
-    // already on disk. The runner enforces the cap while the run is in flight
-    // with the output watchdog in services/runner.ts, which kills the container
-    // on breach. The watchdog samples, so it bounds the write at roughly the
-    // cap rather than exactly; a hard bound needs SCRAPER_DATA_DIR to sit on a
-    // size-limited filesystem, which is a host-provisioning concern.
+    // SIZE: a bind mount carries no quota of its own, and podman's
+    // `--storage-opt size=` applies only to the container's writable layer. The
+    // hard bound is the filesystem under SCRAPER_DATA_DIR/runs: bootstrap step 13
+    // mounts a size-capped tmpfs there. SCRAPER_MAX_OUTPUT_SIZE_MB is enforced
+    // in flight by the sampling output watchdog in services/runner.ts and again
+    // in `collectOutput` after the container exits.
     `-v=${outputDir}:/output:rw,Z,U`,
 
     // Security hardening
@@ -142,9 +134,7 @@ export const buildPodmanArgs = (config: ContainerConfig): string[] => {
   }
 
   // Output location env vars for helper libraries. The filename must travel
-  // with the directory: the runner reads back the manifest's configured
-  // `output:` name, so an SDK that only knew the directory always wrote
-  // data.csv and any other configured name failed the run.
+  // with the directory: the runner reads back the manifest's configured `output:` name.
   args.push("-e=TIMESCRAPE_OUTPUT_DIR=/output");
   args.push(`-e=TIMESCRAPE_OUTPUT_FILE=${outputFile ?? SCRAPER_DEFAULT_OUTPUT_FILE}`);
 

@@ -16,6 +16,8 @@
 import type { Payload } from "payload";
 
 import { COLLECTION_NAMES, PROCESSING_STAGE } from "@/lib/constants/ingest-constants";
+import { hasUnsettledScheduledRun } from "@/lib/ingest/ingest-runs";
+import { getReviewReason } from "@/lib/jobs/utils/reconcile-run";
 import { failIngestJob } from "@/lib/jobs/utils/resource-loading";
 import { logError, logger } from "@/lib/logger";
 import { hasActivePayloadJob } from "@/lib/services/payload-job-queries";
@@ -46,11 +48,19 @@ export interface CleanupStuckScheduledIngestsJobInput {
  * this, the CSV on disk and the stale rows leak forever for every killed run. Mirrors
  * `failStuckScraperRuns` in cleanup-stuck-scrapers-job.ts.
  */
-const failStuckIngestFile = async (payload: Payload, scheduledIngestId: number | string): Promise<number> => {
+const failStuckIngestFile = async (payload: Payload, scheduledIngest: ScheduledIngest): Promise<number> => {
   const sys = asSystem(payload);
+  // Only the stuck run's own files: an earlier paused run may still hold a pending review.
+  const sinceLastRun = scheduledIngest.lastRun ? [{ createdAt: { greater_than_equal: scheduledIngest.lastRun } }] : [];
   const stuckFiles = await sys.find({
     collection: COLLECTION_NAMES.INGEST_FILES,
-    where: { scheduledIngest: { equals: scheduledIngestId }, status: { not_in: ["completed", "failed"] } },
+    where: {
+      and: [
+        { scheduledIngest: { equals: scheduledIngest.id } },
+        { status: { not_in: ["completed", "failed"] } },
+        ...sinceLastRun,
+      ],
+    },
     limit: 0,
     pagination: false,
   });
@@ -86,11 +96,6 @@ interface UnreconciledOutcome {
   reason: string;
 }
 
-const getReviewReason = (reviewJob: { reviewReason?: unknown }): string =>
-  typeof reviewJob.reviewReason === "string" && reviewJob.reviewReason.length > 0
-    ? reviewJob.reviewReason
-    : "manual review required";
-
 /**
  * Reconstruct the outcome of a run that finished but never got its status written.
  *
@@ -101,7 +106,7 @@ const getReviewReason = (reviewJob: { reviewReason?: unknown }): string =>
  * reached `completed` means the import worked, and a job parked at NEEDS_REVIEW means
  * it is waiting on a human. Recording either as failed burns a retry towards
  * auto-disable — and for a review it also destroys the pending review, because
- * `failStuckIngestFile` fails every non-terminal job it finds.
+ * `failStuckIngestFile` fails every non-terminal job of the run.
  */
 const resolveUnreconciledOutcome = async (
   payload: Payload,
@@ -185,7 +190,6 @@ const resetStuckImport = async (
   thresholdHours: number
 ): Promise<void> => {
   try {
-    // Calculate how long it was stuck
     const lastRunTime = scheduledIngest.lastRun ? parseDateInput(scheduledIngest.lastRun) : null;
     const stuckDuration = lastRunTime ? currentTime.getTime() - lastRunTime.getTime() : 0;
     const mayForce = stuckDuration > thresholdHours * FORCE_RESET_THRESHOLD_MULTIPLE * 60 * 60 * 1000;
@@ -201,7 +205,7 @@ const resetStuckImport = async (
         currentTime,
         thresholdHours
       );
-      failedFiles = await failStuckIngestFile(payload, scheduledIngest.id);
+      failedFiles = await failStuckIngestFile(payload, scheduledIngest);
     } catch (error) {
       if (!mayForce) throw error;
       // A schedule that can never run again is worse than a leftover job record.
@@ -278,7 +282,6 @@ export const cleanupStuckScheduledIngestsJob = {
         dryRun,
       });
 
-      // Find all scheduled ingests with "running" status
       const runningImports = await payload.find({
         collection: COLLECTION_NAMES.SCHEDULED_INGESTS,
         where: { lastStatus: { equals: "running" } },
@@ -302,8 +305,7 @@ export const cleanupStuckScheduledIngestsJob = {
         totalRunning: runningImports.docs.length,
         stuckCount: processResult.stuckCount,
         resetCount: processResult.resetCount,
-        // Omitted when nothing was reconciled — the common case reports the same
-        // shape it always did.
+        // Omitted when nothing was reconciled.
         reconciledCount: processResult.reconciledCount > 0 ? processResult.reconciledCount : undefined,
         dryRun,
         errors: processResult.errors.length > 0 ? processResult.errors : undefined,
@@ -346,6 +348,16 @@ const processStuckImport = async (
   const isActive = await hasActivePayloadJob(payload, "input.scheduledIngestId", scheduledIngest.id);
   if (isActive) {
     logger.info("Scheduled ingest appears stuck but has active Payload job, skipping reset", {
+      scheduledIngestId: scheduledIngest.id,
+      name: scheduledIngest.name,
+      stuckMinutes,
+    });
+    return "active";
+  }
+
+  // A dispatched run settles through reconcileRun; its sheets have their own recovery.
+  if (await hasUnsettledScheduledRun(payload, scheduledIngest.id)) {
+    logger.info("Scheduled ingest has an unsettled ingest run, leaving it alone", {
       scheduledIngestId: scheduledIngest.id,
       name: scheduledIngest.name,
       stuckMinutes,

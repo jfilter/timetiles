@@ -2,7 +2,10 @@
  * Tests for LOG_FILE handling.
  *
  * `LOG_FILE` is one deployment-level contract shared with apps/web: set it, and the process
- * writes to stdout AND the file. This app used to silently skip the file in development.
+ * writes to stdout AND the file, in development too.
+ *
+ * @module
+ * @category Tests
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";

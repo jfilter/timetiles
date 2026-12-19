@@ -17,11 +17,8 @@ import {
 } from "@timetiles/shared";
 
 import { getEnv } from "@/lib/config/env";
+import { defaultIfEmpty } from "@/lib/utils/strings";
 import type { Scraper, ScraperRepo } from "@/payload-types";
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 export interface ScraperExecutionJobInput {
   scraperId: number;
@@ -52,10 +49,6 @@ const isUnreachable = (error: unknown): boolean => {
   const cause = error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined;
   return typeof cause?.code === "string" && UNREACHABLE_CODES.has(cause.code);
 };
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 /**
  * Build the code_url string for a git-based repo.
@@ -170,8 +163,7 @@ export const buildRunnerRequest = (scraper: Scraper, repo: ScraperRepo, runUuid:
     entrypoint: scraper.entrypoint,
     // `||`, not `??`: an outputFile cleared to "" must fall back too — the
     // runner rejects empty filenames with a 400.
-    // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing -- empty string must fall back, not just null/undefined
-    output_file: scraper.outputFile || SCRAPER_DEFAULT_OUTPUT_FILE,
+    output_file: defaultIfEmpty(scraper.outputFile, SCRAPER_DEFAULT_OUTPUT_FILE),
     env: parseEnvVars(scraper.envVars),
     limits: {
       timeout_secs: scraper.timeoutSecs ?? SCRAPER_TIMEOUT_DEFAULT_SECONDS,

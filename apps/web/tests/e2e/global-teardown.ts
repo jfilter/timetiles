@@ -11,7 +11,6 @@ import path from "node:path";
 
 import { config as loadEnv } from "dotenv";
 
-// Load environment variables
 loadEnv({ path: path.resolve(process.cwd(), ".env.local") });
 
 import { dropDatabase } from "@/lib/database/operations";
@@ -23,13 +22,13 @@ import { getWorktreeBasePort } from "./utils/worktree-id";
  * Playwright global teardown function.
  */
 export default async function globalTeardown(): Promise<void> {
-  // eslint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
+  // oxlint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
   const serverPid = process.env.E2E_SERVER_PID;
-  // eslint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
+  // oxlint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
   const workerPid = process.env.E2E_WORKER_PID;
-  // eslint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
+  // oxlint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
   const databaseName = process.env.E2E_DATABASE_NAME;
-  // eslint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
+  // oxlint-disable-next-line turbo/no-undeclared-env-vars -- E2E test environment variable set by global-setup
   const serverPort = Number(process.env.E2E_SERVER_PORT ?? getWorktreeBasePort());
 
   // Note: the geocoding stub server (in-process http.Server started by
@@ -46,7 +45,6 @@ export default async function globalTeardown(): Promise<void> {
     }
   }
 
-  // Kill server process
   if (serverPid) {
     console.log(`🧹 Stopping server (PID: ${serverPid})...`);
     try {

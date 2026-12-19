@@ -2,7 +2,7 @@
 
 Full documentation at **[docs.timetiles.io/self-hosting](https://docs.timetiles.io/self-hosting/)**.
 
-## Bootstrap (Fresh Ubuntu 24.04)
+## Bootstrap (Fresh Ubuntu 22.04+, 24.04 Recommended)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jfilter/timetiles/main/deployment/bootstrap/install.sh | sudo bash
@@ -10,11 +10,17 @@ curl -fsSL https://raw.githubusercontent.com/jfilter/timetiles/main/deployment/b
 
 ## Manual Setup
 
+Bootstrap does all of this on a fresh host. A manual install also has to substitute
+`${DOMAIN_NAME}` in `nginx/sites-enabled/*.conf` and provide a temporary certificate
+before nginx can start; the full steps are in the
+[Docker Compose quick start](https://docs.timetiles.io/self-hosting/deployment/#docker-compose-recommended).
+
 ```bash
-cp .env.production.example .env.production   # configure
+./timetiles setup                             # create .env.production, then edit it
 ./timetiles pull                              # pull images
 ./timetiles up                                # start
 ./timetiles ssl                               # SSL via Let's Encrypt
+./timetiles create-admin you@example.com      # first admin account
 ```
 
 ## CLI
@@ -23,9 +29,11 @@ cp .env.production.example .env.production   # configure
 timetiles status     # service health
 timetiles logs       # view logs
 timetiles backup     # create backup
-timetiles update     # pull + redeploy
+timetiles update     # refresh deployment files + images, redeploy
 timetiles check      # full verification
 ```
+
+**Before the first update from an automatically named Docker bridge**, plan a [network migration](#docker-bridge-and-host-firewall). The update runs Compose directly and can interrupt the stack when the network settings change.
 
 ## Directory Structure
 
@@ -33,9 +41,12 @@ After installation, the bootstrap places a real git working tree at
 `/opt/timetiles-src/` (sparse-checkout: `deployment/`, `apps/web/config/`, plus
 `apps/timescrape/` and the scraper SDK sources under `packages/` when the
 scraper is enabled) and points
-`/opt/timetiles` at it via a symlink. `timetiles update` then refreshes
-tracked files with a plain `git pull`; operator state is `.gitignore`d
-inside `deployment/` so it survives the pull.
+`/opt/timetiles` at it via a symlink. `timetiles update` fetches the release tag
+`v$TIMETILES_VERSION` (or `main` when the version is `latest` or `edge`) and runs
+`git reset --hard`, so local edits to tracked files are discarded. Operator state is
+`.gitignore`d inside `deployment/` and survives the update. The update then waits for the
+web health check and exits non-zero if the new release never becomes healthy; roll back by
+setting `TIMETILES_VERSION` to the previous release and running `timetiles update` again.
 
 ```
 /opt/timetiles-src/                    # Real git working tree
@@ -74,6 +85,12 @@ Key variables in `.env.production`:
 | `PAYLOAD_SECRET`    | CMS encryption key (auto-generated)             |
 | `DOMAIN_NAME`       | Your domain (e.g., `app.example.com`)           |
 | `LETSENCRYPT_EMAIL` | Email for SSL notifications                     |
+
+## Docker bridge and host firewall
+
+Compose names the Linux bridge `br-timetiles` so firewall rules can match it after network recreation. If the name is taken, choose a free `DOCKER_BRIDGE_NAME` (up to 15 bytes) in `.env.production`. Keep `DOCKER_NETWORK_SUBNET` aligned with the scraper firewall rule.
+
+When migrating from an automatically named bridge, schedule downtime. Check that the new name is free and keep upstream filtering in place. On a Git-based installation, run `./timetiles down` with the old configuration, then run `./timetiles update` to install the new release and start the stack. This recreates the network and keeps named volumes. Verify the bridge with `ip link show br-timetiles` (or your chosen name), check `./timetiles status` and confirm web and scraper access. To roll back, bring the stack down, restore the previous Compose and firewall configuration, then bring it back up.
 
 ## Backup System
 
@@ -136,7 +153,7 @@ Take a backup, or confirm the data is disposable, then reset:
 TIMETILES_DISCARD_CONTAINER_DB=1 timetiles down
 docker volume rm timetiles_postgres_data
 timetiles up
-timetiles create-admin
+timetiles create-admin you@example.com
 ```
 
 ### SSL Certificate Issues
@@ -171,12 +188,12 @@ That call is container → host, so it lands in the host's `INPUT` chain rather 
 
 ### Enabling scrapers
 
-During bootstrap, pass `--scraper` or set `SKIP_SCRAPER=false` in your bootstrap config. This runs step 13 which:
+During bootstrap, set `SKIP_SCRAPER=false` in your bootstrap config. This runs step 13 which:
 
 1. Installs Podman (rootless)
 2. Builds base images (`timescrape-python`, `timescrape-node`)
-3. Creates the `scraper-sandbox` network and fences the Podman user off from private addresses (public internet only)
-4. Installs the runner as a systemd service
+3. Creates the `scraper-sandbox` network and fences the Podman user off from private addresses (public internet only). Without an active ufw the step fails, unless `SKIP_FIREWALL=true` says the firewall is managed externally
+4. Mounts a size-capped tmpfs at `/tmp/timescrape/runs` for checkouts and run output, and installs the runner as a systemd service that requires it
 5. Generates and configures `SCRAPER_API_KEY`
 
 For manual setup, see `apps/timescrape/docs/SETUP.md`.
@@ -202,8 +219,11 @@ For demos or small deployments. Does **not** include the scraper runner (require
 docker run -d -p 80:80 -p 443:443 \
   -e POSTGRES_PASSWORD=your-password \
   -e PAYLOAD_SECRET=your-secret \
+  -e EMAIL_DISABLED=true \
   -v timetiles-data:/data \
   ghcr.io/jfilter/timetiles:latest-allinone
 ```
+
+The app refuses to start without mail settings. `EMAIL_DISABLED=true` runs without outgoing mail; for mail, set `EMAIL_SMTP_HOST` and `EMAIL_FROM` instead.
 
 See `allinone/` for details.

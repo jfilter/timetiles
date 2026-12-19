@@ -44,7 +44,7 @@ export const tryParseDecimal = (str: string): number | null => {
 
   // Quick validation: must match numeric pattern
   // Allows: 123, -123, 123.456, -123.456, .5, -.5, 1.5e2, 1.5e-2
-  // eslint-disable-next-line security/detect-unsafe-regex -- Well-bounded regex for decimal parsing
+  // oxlint-disable-next-line security/detect-unsafe-regex -- Well-bounded regex for decimal parsing
   const numericRegex = /^-?(?:\d+(?:\.\d+)?|\.\d+)([eE][+-]?\d+)?$/;
   if (numericRegex.test(trimmed)) {
     const decimal = Number.parseFloat(trimmed);
@@ -55,7 +55,7 @@ export const tryParseDecimal = (str: string): number | null => {
   // thousands separator, so a single comma with no dot is unambiguously a
   // decimal separator here — unlike free-form numeric columns, which route
   // through decideNumberFormat/parseLocaleNumber for that ambiguity.
-  // eslint-disable-next-line security/detect-unsafe-regex -- Well-bounded regex for decimal parsing
+  // oxlint-disable-next-line security/detect-unsafe-regex -- Well-bounded regex for decimal parsing
   const euCommaRegex = /^-?(?:\d+,\d+|,\d+)([eE][+-]?\d+)?$/;
   if (euCommaRegex.test(trimmed)) {
     const decimal = Number.parseFloat(trimmed.replace(",", "."));
@@ -230,10 +230,8 @@ export const parseCoordinate = (value: unknown): number | null => {
     return null;
   }
 
-  // Use normalized string value
   const str = normalized;
 
-  // Try to parse as decimal degrees
   const decimal = tryParseDecimal(str);
   if (decimal !== null) {
     return decimal;
@@ -273,12 +271,10 @@ const validateAndNormalizeInput = (value: unknown): string | null => {
     return null;
   }
 
-  // Handle number type
   if (typeof value === "number") {
     return String(value);
   }
 
-  // Convert to string and clean
   const trimmed = valueToString(value).trim();
   return trimmed.startsWith("'") ? trimmed.slice(1).trim() : trimmed;
 };

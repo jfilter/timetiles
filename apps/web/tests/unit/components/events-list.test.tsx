@@ -1,7 +1,7 @@
 /**
  * @module
  */
-import { EventsList } from "@/app/[locale]/(frontend)/explore/_components/events-list";
+import { EventsList } from "@/app/[locale]/(frontend)/(app)/explore/_components/events-list";
 import type { EventListItem } from "@/lib/schemas/events";
 
 import { renderWithProviders, screen } from "../../setup/unit/react-render";
@@ -82,10 +82,8 @@ describe("EventsList", () => {
 
     renderWithProviders(<EventsList events={events} />);
 
-    // Should display venue name
     expect(screen.getByText("Bella Center")).toBeInTheDocument();
 
-    // Should display geocoded address
     expect(screen.getByText("Copenhagen, Denmark")).toBeInTheDocument();
 
     // Event with no location should not display location row
@@ -122,7 +120,6 @@ describe("EventsList", () => {
     expect(screen.getAllByText("Event 1")[0]).toBeInTheDocument();
     expect(screen.getAllByText("Event 10")[0]).toBeInTheDocument();
 
-    // Should have proper container structure - now wrapped in relative div
     const innerContainer = container.querySelector(".space-y-2");
     expect(innerContainer).toBeInTheDocument();
   });

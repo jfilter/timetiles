@@ -31,7 +31,6 @@ import {
 describe("bulkInsertEvents — atomicity", () => {
   let testEnv: Awaited<ReturnType<typeof createIntegrationTestEnvironment>>;
   let payload: Awaited<ReturnType<typeof createIntegrationTestEnvironment>>["payload"];
-  // oxlint-disable-next-line @typescript-eslint/no-explicit-any
   let testUser: any;
   let testCatalogId: number;
   let testDatasetId: number;
@@ -122,8 +121,8 @@ describe("bulkInsertEvents — atomicity", () => {
     expect(created).toBe(2);
     expect(failures).toEqual([]);
     const byString = (x: string, y: string): number => x.localeCompare(y);
-    expect(conflicts.map((x) => x.uniqueId).sort(byString)).toEqual([a, b].sort(byString));
-    expect(conflicts.map((x) => x.index).sort((x, y) => x - y)).toEqual([0, 2]);
+    expect(conflicts.map((x) => x.uniqueId).toSorted(byString)).toEqual([a, b].toSorted(byString));
+    expect(conflicts.map((x) => x.index).toSorted((x, y) => x - y)).toEqual([0, 2]);
   });
 
   it("rolls back events insert when _events_v insert fails", async () => {
@@ -131,28 +130,24 @@ describe("bulkInsertEvents — atomicity", () => {
     const batch = Array.from({ length: 3 }, (_, i) => makeEvent(`${prefix}-${i}`, i));
 
     const originalTransaction = payload.db.drizzle.transaction.bind(payload.db.drizzle);
-    vi.spyOn(payload.db.drizzle, "transaction").mockImplementationOnce(
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      (callback: any) =>
-        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-        originalTransaction((tx: any) => {
-          const originalInsert = tx.insert.bind(tx);
-          // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-          tx.insert = (table: any) => {
-            if (table === _events_v) {
-              throw new Error("simulated _events_v insert failure");
-            }
-            return originalInsert(table);
-          };
-          return callback(tx);
-        })
+    vi.spyOn(payload.db.drizzle, "transaction").mockImplementationOnce((callback: any) =>
+      originalTransaction((tx: any) => {
+        const originalInsert = tx.insert.bind(tx);
+        tx.insert = (table: any) => {
+          if (table === _events_v) {
+            throw new Error("simulated _events_v insert failure");
+          }
+          return originalInsert(table);
+        };
+        return callback(tx);
+      })
     );
 
     // The single failed sub-batch rolls back and is reported via `failures` —
     // no events committed, no orphaned rows, no throw to the caller.
     const { created, failures } = await bulkInsertEvents(payload, batch);
     expect(created).toBe(0);
-    expect(failures.map((f) => f.index).sort((a, b) => a - b)).toEqual([0, 1, 2]);
+    expect(failures.map((f) => f.index).toSorted((a, b) => a - b)).toEqual([0, 1, 2]);
 
     const remaining = (await payload.db.drizzle.execute(sql`
       SELECT COUNT(*)::int AS count
@@ -163,42 +158,34 @@ describe("bulkInsertEvents — atomicity", () => {
   });
 
   it("keeps committed sub-batches when a later sub-batch fails", async () => {
-    // Regression: with multiple sub-batches, an earlier sub-batch commits in its
-    // own transaction. A failure in a later sub-batch must NOT discard the
-    // committed rows or report them as failures. Previously bulkInsertEvents
-    // threw after the first commit, so the caller counted 0 created and marked
-    // every row (including the committed ones) as errored.
+    // Regression: with multiple sub-batches an earlier one commits in its own transaction; a failure
+    // in a later sub-batch must not discard those committed rows or report them as failures.
     const prefix = `bulk-partial-${crypto.randomUUID().slice(0, 8)}`;
     const batch = Array.from({ length: 4 }, (_, i) => makeEvent(`${prefix}-${i}`, i));
 
     // batchSize=2 → two sub-batches: rows [0,1] then [2,3]. Fail only the 2nd.
     const originalTransaction = payload.db.drizzle.transaction.bind(payload.db.drizzle);
     let txCall = 0;
-    vi.spyOn(payload.db.drizzle, "transaction").mockImplementation(
-      // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-      (callback: any) => {
-        txCall++;
-        if (txCall !== 2) return originalTransaction(callback);
-        // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-        return originalTransaction((tx: any) => {
-          const originalInsert = tx.insert.bind(tx);
-          // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-          tx.insert = (table: any) => {
-            if (table === _events_v) {
-              throw new Error("simulated failure on second sub-batch");
-            }
-            return originalInsert(table);
-          };
-          return callback(tx);
-        });
-      }
-    );
+    vi.spyOn(payload.db.drizzle, "transaction").mockImplementation((callback: any) => {
+      txCall++;
+      if (txCall !== 2) return originalTransaction(callback);
+      return originalTransaction((tx: any) => {
+        const originalInsert = tx.insert.bind(tx);
+        tx.insert = (table: any) => {
+          if (table === _events_v) {
+            throw new Error("simulated failure on second sub-batch");
+          }
+          return originalInsert(table);
+        };
+        return callback(tx);
+      });
+    });
 
     const { created, failures } = await bulkInsertEvents(payload, batch, 2);
 
     // First sub-batch committed and counted; only the second sub-batch's rows fail.
     expect(created).toBe(2);
-    expect(failures.map((f) => f.index).sort((a, b) => a - b)).toEqual([2, 3]);
+    expect(failures.map((f) => f.index).toSorted((a, b) => a - b)).toEqual([2, 3]);
 
     const remaining = (await payload.db.drizzle.execute(sql`
       SELECT COUNT(*)::int AS count

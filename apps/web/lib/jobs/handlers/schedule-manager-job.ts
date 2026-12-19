@@ -13,6 +13,7 @@ import type { Payload } from "payload";
 
 import { COLLECTION_NAMES } from "@/lib/constants/ingest-constants";
 import { normalizeIngestErrorMessage } from "@/lib/ingest/error-message";
+import { hasScheduledRunAwaitingReview } from "@/lib/ingest/ingest-runs";
 import { sendScheduledIngestConfigInvalidEmail } from "@/lib/ingest/scheduled-ingest-emails";
 import { claimAndQueueScheduledIngest, isScheduledIngestBusyError } from "@/lib/ingest/trigger-service";
 import type { JobHandlerContext } from "@/lib/jobs/utils/job-context";
@@ -30,11 +31,8 @@ import { processScheduledScrapers } from "./schedule-manager/scraper-scheduling"
 /**
  * Disable a scheduled ingest after detecting an invalid schedule configuration.
  *
- * Previously `getNextExecutionTime` swallowed parse errors and silently rescheduled
- * for 24 hours from now, making broken cron expressions look like "runs once
- * per day." Now the scheduler disables the ingest, stamps a readable
- * `lastError`, and emits an audit entry so operators notice and re-enable
- * after fixing the config.
+ * Stamps a readable `lastError` and emits an audit entry so operators notice and re-enable
+ * after fixing the config, rather than the schedule silently misfiring.
  */
 const disableScheduledIngestForInvalidConfig = async (
   payload: Payload,
@@ -79,7 +77,6 @@ const disableScheduledIngestForInvalidConfig = async (
   }
 };
 
-// Helper to process a single scheduled ingest
 const processScheduledIngest = async (
   payload: Payload,
   scheduledIngest: ScheduledIngest,
@@ -93,6 +90,14 @@ const processScheduledIngest = async (
   // Not a guarantee (stale data), but avoids unnecessary SQL round-trips.
   if (scheduledIngest.lastStatus === "running") {
     logger.info("Skipping scheduled ingest - already running", {
+      scheduledIngestId: scheduledIngest.id,
+      name: scheduledIngest.name,
+    });
+    return false;
+  }
+
+  if (await hasScheduledRunAwaitingReview(payload, scheduledIngest.id)) {
+    logger.info("Skipping scheduled ingest - an earlier run awaits review", {
       scheduledIngestId: scheduledIngest.id,
       name: scheduledIngest.name,
     });
@@ -136,7 +141,6 @@ const processScheduledIngest = async (
   return true;
 };
 
-// Helper to handle import error
 const handleImportError = async (
   payload: Payload,
   scheduledIngest: ScheduledIngest,
@@ -152,7 +156,7 @@ const handleImportError = async (
   // Advance nextRun so the scheduler doesn't retry every minute for a
   // broken import. Without this, a queue failure would leave the old
   // nextRun in the past and re-trigger on every scheduler tick.
-  let nextRun: Date | null = null;
+  let nextRun: Date;
   try {
     nextRun = getNextExecutionTime(scheduledIngest, currentTime);
   } catch (scheduleError) {
@@ -211,7 +215,6 @@ export const scheduleManagerJob = {
 
       const currentTime = new Date();
 
-      // Find all enabled scheduled ingests
       const scheduledIngests = await payload.find({
         collection: COLLECTION_NAMES.SCHEDULED_INGESTS,
         where: { enabled: { equals: true } },

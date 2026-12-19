@@ -14,8 +14,6 @@
  * - The explore-page tests capture data that mutates between runs (other
  *   tests create catalogs/datasets during the suite that bleed into the
  *   filter sidebar here).
- * - The "login page" test actually captures the homepage because the
- *   authenticated fixture redirects `/login` away.
  *
  * To run locally or on a specific CI job, set `E2E_VISUAL_REGRESSION=true`
  * before running Playwright. Baselines are generated on first run; review
@@ -29,7 +27,7 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "../fixtures";
 import { ExplorePage } from "../pages/explore.page";
 
-// eslint-disable-next-line turbo/no-undeclared-env-vars -- test-only opt-in flag
+// oxlint-disable-next-line turbo/no-undeclared-env-vars -- test-only opt-in flag
 const RUN_VISUAL_REGRESSION = process.env.E2E_VISUAL_REGRESSION === "true";
 
 const waitForExploreScreenshotReady = async (page: Page) => {
@@ -43,7 +41,6 @@ test.describe("Visual Regression", () => {
   // current explore layout. The module docstring lists the remaining blockers.
   test.skip(!RUN_VISUAL_REGRESSION, "Opt-in only — set E2E_VISUAL_REGRESSION=true");
 
-  // Use a fixed viewport for consistent screenshots
   test.use({ viewport: { width: 1280, height: 800 } });
 
   test("explore page", async ({ page }) => {
@@ -69,10 +66,16 @@ test.describe("Visual Regression", () => {
     });
   });
 
-  test("login page", async ({ page }) => {
-    await page.goto("/login");
-    await page.waitForLoadState("networkidle");
-    await expect(page).toHaveScreenshot("login-page.png", { maxDiffPixelRatio: 0.01 });
+  test.describe("signed out", () => {
+    // The admin session from setup redirects /login away.
+    test.use({ storageState: { cookies: [], origins: [] } });
+
+    test("login page", async ({ page }) => {
+      await page.goto("/login");
+      await expect(page.getByRole("heading", { name: /welcome back/i })).toBeVisible();
+      await page.waitForLoadState("networkidle");
+      await expect(page).toHaveScreenshot("login-page.png", { maxDiffPixelRatio: 0.01 });
+    });
   });
 
   test("not found page", async ({ page }) => {

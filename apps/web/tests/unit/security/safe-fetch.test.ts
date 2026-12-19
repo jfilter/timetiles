@@ -1,4 +1,4 @@
-/* eslint-disable sonarjs/no-hardcoded-ip -- IP addresses are intentional test values for SSRF validation */
+/* oxlint-disable sonarjs/no-hardcoded-ip -- IP addresses are intentional test values for SSRF validation */
 /**
  * Unit tests for SSRF-safe fetch wrapper.
  *
@@ -16,7 +16,6 @@ import { safeFetch } from "@/lib/security/safe-fetch";
 import { TEST_SECRETS } from "@/tests/constants/test-credentials";
 import { mockLogger } from "@/tests/mocks/services/logger";
 
-// Mock dns.promises.lookup
 vi.mock("node:dns", () => ({ default: { promises: { lookup: vi.fn() } }, promises: { lookup: vi.fn() } }));
 
 // Pinned-dispatcher requests go through the npm undici package's fetch (not
@@ -27,9 +26,6 @@ vi.mock("undici", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return { ...actual, fetch: mockUndiciFetch };
 });
-
-// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced inside describe blocks
-const mockDnsLookup = dns.promises.lookup as unknown as ReturnType<typeof vi.fn>;
 
 /** Helper to create a mock Response with proper headers. */
 const createResponse = (status: number, headers?: Record<string, string>): Response =>

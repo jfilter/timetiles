@@ -30,6 +30,8 @@ export interface IngestGeocodingResult {
   confidence: number;
   /** Formatted/normalized address */
   formattedAddress?: string;
+  /** Provider and bias signature of the lookup; a retry reuses only results with the current one. */
+  lookupKey?: string;
 }
 
 /** Map of location string to a persisted ingest geocoding result. */
@@ -83,7 +85,6 @@ export const getIngestGeocodingCandidate = (job: { interpretationPlan?: unknown 
   const locationField = typeof roles.location === "string" ? roles.location : undefined;
   const locationNameField = typeof roles.locationName === "string" ? roles.locationName : undefined;
 
-  // Return null if neither location field nor location name field was detected
   if (!locationField && !locationNameField) {
     return null;
   }

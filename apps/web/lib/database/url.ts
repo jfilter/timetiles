@@ -82,13 +82,11 @@ export const deriveDatabaseUrl = (baseUrl: string, options: DeriveDatabaseUrlOpt
 
   // Remove any existing _test suffix to avoid duplication
   // Matches: _test, _test_1, etc.
-  // eslint-disable-next-line security/detect-unsafe-regex -- Simple bounded regex for database name cleanup
+  // oxlint-disable-next-line security/detect-unsafe-regex -- Simple bounded regex for database name cleanup
   baseName = baseName.replace(/_test(_\d+)?$/, "");
 
-  // Add _test suffix
   const testBaseName = `${baseName}_test`;
 
-  // Add worker ID if provided
   const derivedName = options.workerId ? `${testBaseName}_${options.workerId}` : testBaseName;
 
   return withDatabaseName(baseUrl, derivedName);

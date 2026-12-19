@@ -9,7 +9,7 @@
  * @category Tests
  */
 /* oxlint-disable promise/prefer-await-to-then, unicorn/no-thenable */
-// Import centralized mocks FIRST
+// Import centralized mocks first
 import "@/tests/mocks/services/logger";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -90,8 +90,8 @@ describe("create-events-batch onFail isolation", () => {
     vi.clearAllMocks();
 
     mockPayload = {
-      // cleanupPriorAttempt loads the job to scope its delete by createdAt.
       update: vi.fn().mockResolvedValue({}),
+      // cleanupPriorAttempt loads the job to scope its delete by createdAt.
       findByID: vi.fn().mockResolvedValue({ id: "import-onfail-1", createdAt: "2026-01-01T00:00:00.000Z", dataset: 1 }),
       db: { drizzle: createDrizzleMock() },
     };
@@ -102,7 +102,17 @@ describe("create-events-batch onFail isolation", () => {
     input: { ingestJobId: "import-onfail-1" },
     job: { id: "job-1", error: "Something went wrong" },
     req: { payload: mockPayload as any },
+    taskStatus: { totalTried: createEventsBatchJob.retries },
     ...overrides,
+  });
+
+  it("leaves the job and its events alone on a failed attempt that Payload will retry", async () => {
+    mockPayload.db.drizzle = createDrizzleMock({ selectResult: [{ id: 1 }] });
+
+    await createEventsBatchJob.onFail(buildArgs({ taskStatus: null }));
+
+    expect(mockPayload.update).not.toHaveBeenCalled();
+    expect(mockPayload.db.drizzle.select).not.toHaveBeenCalled();
   });
 
   it("should update status to FAILED even when cleanup throws", async () => {
@@ -128,7 +138,6 @@ describe("create-events-batch onFail isolation", () => {
   });
 
   it("should call both cleanup and status update when both succeed", async () => {
-    // Setup: cleanupPriorAttempt finds some events to delete
     mockPayload.db.drizzle = createDrizzleMock({ selectResult: [{ id: 1 }, { id: 2 }] });
 
     await createEventsBatchJob.onFail(buildArgs());
@@ -136,7 +145,6 @@ describe("create-events-batch onFail isolation", () => {
     // Cleanup ran (drizzle select was called)
     expect(mockPayload.db.drizzle.select).toHaveBeenCalled();
 
-    // Status update was called
     expect(mockPayload.update).toHaveBeenCalledWith(
       expect.objectContaining({
         collection: "ingest-jobs",
@@ -176,5 +184,55 @@ describe("create-events-batch onFail isolation", () => {
     // Neither cleanup nor status update should be called
     expect(mockPayload.update).not.toHaveBeenCalled();
     expect(mockPayload.db.drizzle.select).not.toHaveBeenCalled();
+  });
+
+  describe("superseded task generation", () => {
+    const jobAt = (generation: number) =>
+      mockPayload.findByID.mockResolvedValue({
+        id: "import-onfail-1",
+        generation,
+        stage: "create-events",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        dataset: 1,
+      });
+
+    it("neither rolls back nor fails a newer generation", async () => {
+      jobAt(2);
+      mockPayload.db.drizzle = createDrizzleMock({ selectResult: [{ id: 1 }] });
+
+      await createEventsBatchJob.onFail(buildArgs({ input: { ingestJobId: "import-onfail-1", generation: 1 } }));
+
+      expect(mockPayload.db.drizzle.select).not.toHaveBeenCalled();
+      expect(mockPayload.update).not.toHaveBeenCalled();
+    });
+
+    it("leaves newer work alone when the generation moved while the rollback waited for the lease", async () => {
+      jobAt(2);
+      const atOne = { id: "import-onfail-1", generation: 1, createdAt: "2026-01-01T00:00:00.000Z", dataset: 1 };
+      // Current at the first check and when the rollback loads the job; bumped once the lease is held.
+      mockPayload.findByID.mockResolvedValueOnce(atOne).mockResolvedValueOnce(atOne);
+      mockPayload.db.drizzle = createDrizzleMock({ selectResult: [{ id: 1 }] });
+
+      await createEventsBatchJob.onFail(buildArgs({ input: { ingestJobId: "import-onfail-1", generation: 1 } }));
+
+      // The generation-checked FAILED write is covered by tests/integration/jobs/task-generation-writes.
+      expect(mockPayload.db.drizzle.select).not.toHaveBeenCalled();
+    });
+
+    it("skips create-events without touching events", async () => {
+      jobAt(2);
+      mockPayload.db.drizzle = createDrizzleMock({ selectResult: [{ id: 1 }] });
+      const context = {
+        req: { payload: mockPayload },
+        job: { id: "job-1" },
+        input: { ingestJobId: "import-onfail-1", generation: 1 },
+      };
+
+      const result = await createEventsBatchJob.handler(context as never);
+
+      expect(result.output).toMatchObject({ eventCount: 0, reason: "superseded" });
+      expect(mockPayload.db.drizzle.select).not.toHaveBeenCalled();
+      expect(mockPayload.update).not.toHaveBeenCalled();
+    });
   });
 });

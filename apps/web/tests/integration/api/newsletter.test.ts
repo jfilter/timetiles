@@ -29,7 +29,6 @@ describe("/api/newsletter/subscribe", () => {
     testEnv = await createIntegrationTestEnvironment();
     payload = testEnv.payload;
 
-    // Create mock newsletter service server
     mockServer = new TestServer();
 
     // Track all requests received by mock server
@@ -48,7 +47,6 @@ describe("/api/newsletter/subscribe", () => {
           },
         });
 
-        // Return success response
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ message: "Successfully subscribed!" }));
       });
@@ -74,7 +72,6 @@ describe("/api/newsletter/subscribe", () => {
   });
 
   beforeEach(() => {
-    // Clear received requests before each test
     requestsReceived = [];
     // Reset rate limit service to ensure clean state
     resetRateLimitService();
@@ -85,7 +82,7 @@ describe("/api/newsletter/subscribe", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        // eslint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
+        // oxlint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
         "x-forwarded-for": "192.168.1.1", // Unique IP for this test
       },
       body: JSON.stringify({ email: "test@example.com" }),
@@ -94,7 +91,6 @@ describe("/api/newsletter/subscribe", () => {
     const response = await POST(request, {} as any);
     const data = await response.json();
 
-    // Verify API response
     expect(response.status).toBe(200);
     expect(data.message).toContain("subscribed");
 
@@ -131,7 +127,6 @@ describe("/api/newsletter/subscribe", () => {
       // Verify NO HTTP call was made (validation happens first)
       expect(requestsReceived).toHaveLength(0);
 
-      // Reset for next iteration
       requestsReceived = [];
     }
   });
@@ -151,7 +146,7 @@ describe("/api/newsletter/subscribe", () => {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          // eslint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
+          // oxlint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
           "x-forwarded-for": "192.168.1.100", // Same IP for all requests
         },
         body: JSON.stringify({ email }),
@@ -163,7 +158,6 @@ describe("/api/newsletter/subscribe", () => {
       results.push({ email, status: response.status, data, retryAfter: response.headers.get("Retry-After") });
     }
 
-    // First request should succeed
     expect(results[0]?.status).toBe(200);
 
     // Second and third requests should be rate limited (burst limit: 1 per 10 seconds)
@@ -193,14 +187,14 @@ describe("/api/newsletter/subscribe", () => {
       );
 
     try {
-      // eslint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
+      // oxlint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
       expect((await subscribe("logged-success@example.com", "192.168.1.201")).status).toBe(200);
 
       await payload.updateGlobal({
         slug: "settings",
         data: { newsletter: { serviceUrl: `${mockServerUrl}/subscribe-fail` } },
       });
-      // eslint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
+      // oxlint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
       expect((await subscribe("logged-failure@example.com", "192.168.1.202")).status).toBe(500);
 
       const logged = JSON.stringify([...info.mock.calls, ...error.mock.calls]);
@@ -228,7 +222,7 @@ describe("/api/newsletter/subscribe", () => {
       const response = await POST(
         new NextRequest("http://localhost:3000/api/newsletter/subscribe", {
           method: "POST",
-          // eslint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
+          // oxlint-disable-next-line sonarjs/no-hardcoded-ip -- Test IP address
           headers: { "Content-Type": "application/json", "x-forwarded-for": "192.168.1.203" },
           body: JSON.stringify({ email: "service-error@example.com" }),
         }),

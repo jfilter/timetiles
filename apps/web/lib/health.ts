@@ -47,8 +47,7 @@ const getEnvValue = (key: string): string | undefined => {
   return undefined;
 };
 
-// eslint-disable-next-line @typescript-eslint/require-await -- Async for interface compatibility with wrapHealthCheck
-const checkEnvironmentVariables = async (): Promise<HealthCheckResult> => {
+const checkEnvironmentVariables = (): HealthCheckResult => {
   logger.debug("Checking environment variables");
   const requiredVars = ["PAYLOAD_SECRET", "DATABASE_URL"];
   const missingVars = requiredVars.filter((v) => {
@@ -77,7 +76,6 @@ const checkUploadsDirectory = async (): Promise<HealthCheckResult> => {
   let currentDir = process.cwd();
   let projectRoot = currentDir;
 
-  // Constants for path matching
   const APPS_WEB_PATH = "/apps/web/";
   const APPS_WEB_SUFFIX = "/apps/web";
   // Walk up directories to find the web app root (where package.json is)
@@ -167,8 +165,7 @@ const summarizeGeocodingProbe = (probe: Record<string, unknown>, enabledCount: n
   const detail = failed.map(([name, outcome]) => `${name}: ${describeProbeError(outcome)}`).join("; ");
 
   // Every provider failing is the state this check exists to catch: an expired
-  // key or upstream outage fails every geocode-batch job, and the old row-count
-  // check stayed green throughout.
+  // key or upstream outage fails every geocode-batch job.
   if (working.length === 0) {
     return {
       status: "error",
@@ -244,7 +241,7 @@ const checkGeocodingService = async (): Promise<HealthCheckResult> => {
     // run a probe and store an equally fresh verdict, so there is nothing to
     // lose. The memo exists to bound how often the provider is touched, not
     // to serialise callers.
-    // eslint-disable-next-line require-atomic-updates -- see above
+    // oxlint-disable-next-line core/require-atomic-updates -- see above
     geocodingProbeCache = { at: Date.now(), result };
 
     logger.debug("Geocoding service check complete", { status: result.status, totalProviders: providers.totalDocs });
@@ -281,7 +278,6 @@ const checkMigrations = async (): Promise<HealthCheckResult> => {
     logger.debug("Getting Payload instance for migrations check");
     const payload = await getPayload({ config });
 
-    // Constants for path matching
     const APPS_WEB_PATH = "/apps/web/";
     const APPS_WEB_SUFFIX = "/apps/web";
 
@@ -412,8 +408,7 @@ const isPlaceholderHost = (host: string | undefined): boolean => {
   );
 };
 
-// eslint-disable-next-line @typescript-eslint/require-await -- Async for interface compatibility with wrapHealthCheck
-const checkEmailConfiguration = async (): Promise<HealthCheckResult> => {
+const checkEmailConfiguration = (): HealthCheckResult => {
   logger.debug("Checking email configuration");
 
   const env = getEnv();
@@ -423,8 +418,7 @@ const checkEmailConfiguration = async (): Promise<HealthCheckResult> => {
   // A placeholder host is the worst of both worlds: the app treats it as a
   // working mail server, so every send fails with ENOTFOUND. That includes the
   // verification email Payload sends while registering the first admin, which
-  // leaves a fresh deployment with no way to create one. This used to report
-  // "healthy" purely because the variable was set.
+  // leaves a fresh deployment with no way to create one.
   if (hasSmtpHost && isPlaceholderHost(env.EMAIL_SMTP_HOST)) {
     logger.warn("EMAIL_SMTP_HOST is a placeholder", { host: env.EMAIL_SMTP_HOST });
     return {
@@ -435,15 +429,17 @@ const checkEmailConfiguration = async (): Promise<HealthCheckResult> => {
     };
   }
 
-  if (isProduction && !hasSmtpHost) {
-    // Degraded rather than error: running without outgoing mail is a supported
-    // configuration, not a fault. The app works; account verification and
-    // password resets simply are not delivered.
-    logger.warn("SMTP not configured in production - outgoing email is disabled");
+  if (env.EMAIL_DISABLED) {
+    logger.warn("Outgoing email is disabled by EMAIL_DISABLED");
     return {
       status: "degraded",
-      message: "SMTP not configured (EMAIL_SMTP_HOST not set) - outgoing email is disabled",
+      message: "Outgoing email is disabled (EMAIL_DISABLED=true) - signup and password reset are unavailable",
     };
+  }
+
+  if (isProduction && !hasSmtpHost) {
+    logger.warn("SMTP not configured in production");
+    return { status: "error", message: "EMAIL_SMTP_HOST is not set and EMAIL_DISABLED is not true" };
   }
 
   if (hasSmtpHost) {
@@ -544,7 +540,7 @@ const checkScraperRunner = async (): Promise<HealthCheckResult> => {
 };
 
 const wrapHealthCheck = async (
-  checkFn: () => Promise<HealthCheckResult>,
+  checkFn: () => HealthCheckResult | Promise<HealthCheckResult>,
   checkName: string
 ): Promise<HealthCheckResult> => {
   try {

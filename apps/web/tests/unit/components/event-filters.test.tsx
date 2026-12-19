@@ -7,7 +7,6 @@ import type { DataSourcesResponse } from "@/lib/hooks/use-data-sources-query";
 import { createCatalogs, createDatasets } from "../../mocks";
 import { fireEvent, renderWithProviders, waitFor, within } from "../../setup/unit/react-render";
 
-// Convert mock data to lightweight format
 const mockCatalogs = createCatalogs(2);
 const mockDatasets = createDatasets(3);
 
@@ -21,10 +20,15 @@ const mockDataSources: DataSourcesResponse = {
   })),
 };
 
-// Mock the useDataSourcesQuery hook
+const dataSourcesState = vi.hoisted(() => ({ current: null as DataSourcesResponse | null }));
+
 vi.mock("@/lib/hooks/use-data-sources-query", () => ({
-  useDataSourcesQuery: () => ({ data: mockDataSources, isLoading: false, error: null }),
+  useDataSourcesQuery: () => ({ data: dataSourcesState.current, isLoading: false, error: null }),
 }));
+
+beforeEach(() => {
+  dataSourcesState.current = mockDataSources;
+});
 
 // Mock the view context (no view active by default)
 const mockViewContext = {
@@ -57,7 +61,6 @@ describe("EventFilters", () => {
     const catalogCheckbox = within(container).getByRole("checkbox", { name: "Select all datasets in Test Catalog 1" });
     expect(catalogCheckbox).not.toBeDisabled();
 
-    // Click the catalog checkbox to select all its datasets
     fireEvent.click(catalogCheckbox);
 
     // After click, the aria-label should change to "Deselect all" (selected state)
@@ -81,6 +84,42 @@ describe("EventFilters", () => {
 
     // Should show the clear button when dates are set
     expect(container).toHaveTextContent("Clear date filters");
+  });
+
+  test("renders the clear date filters button in the muted token without opacity dimming", () => {
+    const searchParams = new URLSearchParams("startDate=2024-01-01&endDate=2024-12-31");
+
+    const { getByRole } = renderWithProviders(<EventFilters />, { searchParams });
+
+    const clear = getByRole("button", { name: "Clear date filters" });
+    expect(clear).toHaveClass("text-muted-foreground");
+    expect(clear.className).not.toMatch(/text-[\w-]+\/\d+/);
+  });
+
+  test("clears date filters when no visible dataset has temporal data", async () => {
+    dataSourcesState.current = {
+      ...mockDataSources,
+      datasets: mockDataSources.datasets.map((d) => ({ ...d, hasTemporalData: false })),
+    };
+    const onUrlUpdate = vi.fn();
+    const searchParams = new URLSearchParams("startDate=2024-01-01&endDate=2024-12-31");
+
+    renderWithProviders(<EventFilters />, { searchParams, onUrlUpdate });
+
+    await waitFor(() => expect(onUrlUpdate).toHaveBeenCalled());
+    const { searchParams: updated } = onUrlUpdate.mock.lastCall![0] as { searchParams: URLSearchParams };
+    expect(updated.has("startDate")).toBe(false);
+    expect(updated.has("endDate")).toBe(false);
+  });
+
+  test("keeps date filters while temporal data is visible", async () => {
+    const onUrlUpdate = vi.fn();
+    const searchParams = new URLSearchParams("startDate=2024-01-01&endDate=2024-12-31");
+
+    const { container } = renderWithProviders(<EventFilters />, { searchParams, onUrlUpdate });
+
+    await waitFor(() => expect(container).toHaveTextContent("Clear date filters"));
+    expect(onUrlUpdate).not.toHaveBeenCalled();
   });
 
   test("does not show clear date filters button when no dates are set", () => {

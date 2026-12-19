@@ -17,6 +17,7 @@ import { apiRoute, safeFindByID, ValidationError } from "@/lib/api";
 import { PROCESSING_STAGE } from "@/lib/constants/ingest-constants";
 import { getTransactionAwareDrizzle } from "@/lib/database/drizzle-transaction";
 import { prepareIngestFileRecovery } from "@/lib/ingest/ingest-file-status";
+import { queueIngestProcess } from "@/lib/ingest/ingest-runs";
 import { logger } from "@/lib/logger";
 import { NumericIdParamSchema } from "@/lib/schemas/common";
 import { requireRelationId } from "@/lib/utils/relation-id";
@@ -30,10 +31,8 @@ export const POST = apiRoute({
   handler: async ({ payload, user, params }) => {
     const { id } = params;
 
-    // Get the import job with access control
     const ingestJob = await safeFindByID(payload, { collection: "ingest-jobs", id, depth: 1, user });
 
-    // Verify job is in failed state
     if (ingestJob.stage !== PROCESSING_STAGE.FAILED) {
       throw new ValidationError(`Ingest job is not in failed state. Current stage: ${ingestJob.stage}`);
     }
@@ -53,11 +52,7 @@ export const POST = apiRoute({
       if (claimed.length === 0) {
         throw new ValidationError("Ingest job is not in failed state (already being retried).");
       }
-      await payload.jobs.queue({
-        workflow: "ingest-process",
-        input: { ingestJobId: String(ingestJob.id), resumeFrom: "analyze-duplicates" },
-        req,
-      });
+      await queueIngestProcess(req, ingestJob.id, "analyze-duplicates");
       await commitTransaction(req);
     } catch (error) {
       await killTransaction(req);

@@ -101,6 +101,7 @@ const mockGeocodingSuccess = () => {
 
   vi.spyOn(geocodingModule, "createGeocodingService").mockReturnValue({
     isEnabled: () => Promise.resolve(true),
+    lookupSignature: () => Promise.resolve("test-providers"),
     geocode: vi.fn().mockResolvedValue(mockResult),
     batchGeocode: vi.fn().mockImplementation((addresses: string[]) => {
       const results = new Map();
@@ -145,56 +146,11 @@ describe("Workflow Combinations (Integration)", () => {
     }
   });
 
-  beforeEach(async () => {
-    mockGeocodingSuccess();
-    await testEnv.seedManager.truncate(IMPORT_PIPELINE_COLLECTIONS_TO_RESET);
-  });
-
-  // ── 1. Happy path: single-sheet CSV completes successfully ──
-
-  it("should complete single-sheet CSV through full pipeline with events created", async () => {
-    const csvContent = `title,date,location
-"Alpha Conference","2024-06-15","Berlin"
-"Beta Meetup","2024-07-20","Munich"
-"Gamma Workshop","2024-08-10","Hamburg"`;
-
-    const ingestFile = await createIngestFileForWorkflow(payload, testCatalogId, csvContent, testUser);
-    await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
-
-    const result = await runUntilSettled(payload, ingestFile.id);
-
-    expect(result.settled).toBe(true);
-    expect(result.ingestFile.status).toBe("completed");
-
-    // Verify ingest job completed
-    const ingestJobs = await payload.find({
-      collection: "ingest-jobs",
-      where: { ingestFile: { equals: ingestFile.id } },
-    });
-    expect(ingestJobs.docs).toHaveLength(1);
-    expect(ingestJobs.docs[0].stage).toBe(PROCESSING_STAGE.COMPLETED);
-
-    // Verify events created (scoped to this ingest file's dataset)
-    const ingestJobDoc = ingestJobs.docs[0];
-    const datasetId = typeof ingestJobDoc.dataset === "object" ? ingestJobDoc.dataset.id : ingestJobDoc.dataset;
-    const events = await payload.find({ collection: "events", where: { dataset: { equals: datasetId } }, limit: 10 });
-    expect(events.docs).toHaveLength(3);
-
-    const titles = events.docs.map((e: any) => e.transformedData?.title);
-    expect(titles).toContain("Alpha Conference");
-    expect(titles).toContain("Beta Meetup");
-    expect(titles).toContain("Gamma Workshop");
-  });
-
-  // ── 2. Schema drift → NEEDS_REVIEW → approve → completes ──
-
-  it("should pause at NEEDS_REVIEW for schema drift and complete after approval", async () => {
-    // Create a dataset with a locked schema (schema drift will require approval)
+  /** A locked dataset whose published schema has title, date and location. */
+  const createLockedDatasetWithSchema = async () => {
     const { dataset } = await withDataset(testEnv, testCatalogId, {
       schemaConfig: { locked: true, autoGrow: false, autoApproveNonBreaking: false },
     });
-
-    // Create a published schema version for this dataset
     await payload.create({
       collection: "dataset-schemas",
       data: {
@@ -218,10 +174,56 @@ describe("Workflow Combinations (Integration)", () => {
         schemaSummary: { totalFields: 3, newFields: [], removedFields: [], typeChanges: [], enumChanges: [] },
       },
     });
-
-    // Link published schema to dataset
     const schemas = await payload.find({ collection: "dataset-schemas", where: { dataset: { equals: dataset.id } } });
     await payload.update({ collection: "datasets", id: dataset.id, data: { currentSchema: schemas.docs[0].id } });
+    return dataset;
+  };
+
+  beforeEach(async () => {
+    mockGeocodingSuccess();
+    await testEnv.seedManager.truncate(IMPORT_PIPELINE_COLLECTIONS_TO_RESET);
+  });
+
+  // ── 1. Happy path: single-sheet CSV completes successfully ──
+
+  it("should complete single-sheet CSV through full pipeline with events created", async () => {
+    const csvContent = `title,date,location
+"Alpha Conference","2024-06-15","Berlin"
+"Beta Meetup","2024-07-20","Munich"
+"Gamma Workshop","2024-08-10","Hamburg"`;
+
+    const ingestFile = await createIngestFileForWorkflow(payload, testCatalogId, csvContent, testUser);
+    await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
+
+    const result = await runUntilSettled(payload, ingestFile.id);
+
+    expect(result.settled).toBe(true);
+    expect(result.ingestFile.status).toBe("completed");
+
+    const ingestJobs = await payload.find({
+      collection: "ingest-jobs",
+      where: { ingestFile: { equals: ingestFile.id } },
+    });
+    expect(ingestJobs.docs).toHaveLength(1);
+    expect(ingestJobs.docs[0].stage).toBe(PROCESSING_STAGE.COMPLETED);
+
+    // Verify events created (scoped to this ingest file's dataset)
+    const ingestJobDoc = ingestJobs.docs[0];
+    const datasetId = typeof ingestJobDoc.dataset === "object" ? ingestJobDoc.dataset.id : ingestJobDoc.dataset;
+    const events = await payload.find({ collection: "events", where: { dataset: { equals: datasetId } }, limit: 10 });
+    expect(events.docs).toHaveLength(3);
+
+    const titles = events.docs.map((e: any) => e.transformedData?.title);
+    expect(titles).toContain("Alpha Conference");
+    expect(titles).toContain("Beta Meetup");
+    expect(titles).toContain("Gamma Workshop");
+  });
+
+  // ── 2. Schema drift → NEEDS_REVIEW → approve → completes ──
+
+  it("should pause at NEEDS_REVIEW for schema drift and complete after approval", async () => {
+    // A locked dataset with a published schema, so schema drift requires approval
+    const dataset = await createLockedDatasetWithSchema();
 
     // CSV with a new column (category) that differs from the existing schema
     const csvContent = `title,date,location,category
@@ -233,7 +235,6 @@ describe("Workflow Combinations (Integration)", () => {
     });
     await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
 
-    // Run until the ingest job reaches NEEDS_REVIEW
     const reviewResult = await runJobsUntilIngestJobStage(
       payload,
       ingestFile.id,
@@ -275,7 +276,6 @@ describe("Workflow Combinations (Integration)", () => {
     expect(finalResult.settled).toBe(true);
     expect(finalResult.ingestFile.status).toBe("completed");
 
-    // Verify ingest job completed
     const completedJob = await payload.findByID({ collection: "ingest-jobs", id: ingestJobId });
     expect(completedJob.stage).toBe(PROCESSING_STAGE.COMPLETED);
 
@@ -287,37 +287,8 @@ describe("Workflow Combinations (Integration)", () => {
   // ── 3. Schema drift → NEEDS_REVIEW → NOT approved → stays paused ──
 
   it("should stay at NEEDS_REVIEW when schema drift is not approved", async () => {
-    // Create a locked dataset with an existing schema
-    const { dataset } = await withDataset(testEnv, testCatalogId, {
-      schemaConfig: { locked: true, autoGrow: false, autoApproveNonBreaking: false },
-    });
-
-    await payload.create({
-      collection: "dataset-schemas",
-      data: {
-        dataset: dataset.id,
-        versionNumber: 1,
-        _status: "published",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            date: { type: "string", format: "date" },
-            location: { type: "string" },
-          },
-          required: ["title", "date"],
-        },
-        fieldMetadata: {
-          title: { occurrences: 100, occurrencePercent: 100 },
-          date: { occurrences: 100, occurrencePercent: 100 },
-          location: { occurrences: 100, occurrencePercent: 100 },
-        },
-        schemaSummary: { totalFields: 3, newFields: [], removedFields: [], typeChanges: [], enumChanges: [] },
-      },
-    });
-
-    const schemas = await payload.find({ collection: "dataset-schemas", where: { dataset: { equals: dataset.id } } });
-    await payload.update({ collection: "datasets", id: dataset.id, data: { currentSchema: schemas.docs[0].id } });
+    // A locked dataset with a published schema, so schema drift requires approval
+    const dataset = await createLockedDatasetWithSchema();
 
     // CSV with schema drift (new "priority" column)
     const csvContent = `title,date,location,priority
@@ -329,7 +300,6 @@ describe("Workflow Combinations (Integration)", () => {
     });
     await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
 
-    // Run until NEEDS_REVIEW
     const reviewResult = await runJobsUntilIngestJobStage(
       payload,
       ingestFile.id,
@@ -345,7 +315,6 @@ describe("Workflow Combinations (Integration)", () => {
     await payload.jobs.run({ allQueues: true, limit: 100 });
     await payload.jobs.run({ allQueues: true, limit: 100 });
 
-    // Verify ingest job is still in NEEDS_REVIEW
     const unchangedJob = await payload.findByID({ collection: "ingest-jobs", id: reviewResult.ingestJob!.id });
     expect(unchangedJob.stage).toBe(PROCESSING_STAGE.NEEDS_REVIEW);
 
@@ -359,7 +328,64 @@ describe("Workflow Combinations (Integration)", () => {
     expect(file.datasetsProcessed).toBe(1);
   }, 60000);
 
-  // ── 4. onSuccess callback marks IngestJob as COMPLETED ──
+  it("marks a resumed import and its file failed only after the last retry", async () => {
+    const dataset = await createLockedDatasetWithSchema();
+    const csvContent = `title,date,location,category
+"Retry Event","2024-04-01","Berlin","tech"`;
+    const ingestFile = await createIngestFileForWorkflow(payload, testCatalogId, csvContent, testUser, {
+      datasetId: dataset.id,
+    });
+    await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
+    const reviewResult = await runJobsUntilIngestJobStage(
+      payload,
+      ingestFile.id,
+      (ingestJob) => ingestJob.stage === PROCESSING_STAGE.NEEDS_REVIEW,
+      { maxIterations: 40 }
+    );
+    expect(reviewResult.matched).toBe(true);
+    const ingestJobId = reviewResult.ingestJob!.id;
+
+    // Every geocode-batch attempt of the post-review workflow fails.
+    vi.spyOn(geocodingModule, "createGeocodingService").mockReturnValue({
+      isEnabled: () => Promise.resolve(true),
+      lookupSignature: () => Promise.resolve("test-providers"),
+      geocode: vi.fn().mockRejectedValue(new Error("Geocoding service unavailable")),
+      batchGeocode: vi.fn().mockRejectedValue(new Error("Geocoding service unavailable")),
+      testConfiguration: vi.fn().mockResolvedValue({}),
+    } as unknown as geocodingModule.GeocodingService);
+    const currentJob = await payload.findByID({ collection: "ingest-jobs", id: ingestJobId });
+    await payload.update({
+      collection: "ingest-jobs",
+      id: ingestJobId,
+      data: {
+        schemaValidation: {
+          ...currentJob.schemaValidation,
+          approved: true,
+          approvedBy: testUser.id,
+          approvedAt: new Date().toISOString(),
+        },
+      },
+      user: testUser,
+    });
+
+    // The first failed attempt is retried: the job is not yet terminal.
+    await payload.jobs.run({ allQueues: true, limit: 100 });
+    const afterFirstAttempt = await payload.findByID({ collection: "ingest-jobs", id: ingestJobId });
+    expect(afterFirstAttempt.stage).not.toBe(PROCESSING_STAGE.FAILED);
+
+    const finalResult = await runUntilSettled(payload, ingestFile.id, 20);
+    expect(finalResult.ingestFile.status).toBe("failed");
+    const failedJob = await payload.findByID({ collection: "ingest-jobs", id: ingestJobId });
+    expect(failedJob.stage).toBe(PROCESSING_STAGE.FAILED);
+    const processJobs = await payload.find({
+      collection: "payload-jobs",
+      where: { workflowSlug: { equals: "ingest-process" } },
+    });
+    expect(processJobs.docs).toHaveLength(1);
+    expect(processJobs.docs[0].hasError).toBe(true);
+  }, 60000);
+
+  // ── 4. create-events marks IngestJob as COMPLETED ──
 
   it("should mark IngestJob as COMPLETED via create-events onSuccess callback", async () => {
     const csvContent = `title,date,location
@@ -373,7 +399,7 @@ describe("Workflow Combinations (Integration)", () => {
     expect(result.settled).toBe(true);
     expect(result.ingestFile.status).toBe("completed");
 
-    // The create-events task's onSuccess callback sets stage to COMPLETED
+    // The create-events handler (finalizeCompletedStage) sets stage to COMPLETED
     const ingestJobs = await payload.find({
       collection: "ingest-jobs",
       where: { ingestFile: { equals: ingestFile.id } },
@@ -452,7 +478,6 @@ describe("Workflow Combinations (Integration)", () => {
     });
     await payload.jobs.queue({ workflow: "manual-ingest", input: { ingestFileId: String(ingestFile.id) } });
 
-    // Run until NEEDS_REVIEW
     const reviewResult = await runJobsUntilIngestJobStage(
       payload,
       ingestFile.id,
@@ -497,6 +522,7 @@ describe("Workflow Combinations (Integration)", () => {
     // Override the mock to fail all geocoding
     vi.spyOn(geocodingModule, "createGeocodingService").mockReturnValue({
       isEnabled: () => Promise.resolve(true),
+      lookupSignature: () => Promise.resolve("test-providers"),
       geocode: vi.fn().mockRejectedValue(new Error("Geocoding service unavailable")),
       batchGeocode: vi.fn().mockRejectedValue(new Error("Geocoding service unavailable")),
       testConfiguration: vi.fn().mockResolvedValue({}),
@@ -566,7 +592,6 @@ describe("Workflow Combinations (Integration)", () => {
     expect(result2.settled).toBe(true);
     expect(result2.ingestFile.status).toBe("completed");
 
-    // Verify events from second import exist
     const ingestJobs2 = await payload.find({ collection: "ingest-jobs", where: { ingestFile: { equals: file2.id } } });
     const datasetId2 =
       typeof ingestJobs2.docs[0].dataset === "object" ? ingestJobs2.docs[0].dataset.id : ingestJobs2.docs[0].dataset;
@@ -577,7 +602,6 @@ describe("Workflow Combinations (Integration)", () => {
     });
     expect(eventsFromFile2.docs.length).toBeGreaterThanOrEqual(2);
 
-    // Verify both ingest files show completed
     const finalFile1 = await payload.findByID({ collection: "ingest-files", id: file1.id });
     const finalFile2 = await payload.findByID({ collection: "ingest-files", id: file2.id });
     expect(finalFile1.status).toBe("completed");

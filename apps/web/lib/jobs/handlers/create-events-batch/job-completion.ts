@@ -12,6 +12,7 @@ import type { Payload } from "payload";
 
 import { COLLECTION_NAMES } from "@/lib/constants/ingest-constants";
 import { normalizeIngestErrorMessage } from "@/lib/ingest/error-message";
+import { releaseEventQuota, reserveEventQuota, settleEventQuota } from "@/lib/ingest/event-quota-ledger";
 import {
   getDuplicateSummary,
   getNewEventCountForQuota,
@@ -52,52 +53,16 @@ const getEventQuotaOwner = async (
   return { user, userId };
 };
 
-const reconcileReservedEventQuota = async (
-  payload: Payload,
-  ingestJobId: string | number,
-  reservedEvents: number,
-  actualEventsCreated: number
-): Promise<void> => {
-  const owner = await getEventQuotaOwner(payload, ingestJobId);
-  if (!owner) return;
-
-  const quotaService = createQuotaService(payload);
-  const adjustment = actualEventsCreated - reservedEvents;
-
-  if (adjustment > 0) {
-    // Non-throwing: the import already committed, so a top-up crossing the limit
-    // must not roll back committed events. Usage is allowed to exceed the cap here.
-    await quotaService.checkAndIncrementUsage(owner.user, "TOTAL_EVENTS", adjustment, undefined, false);
-  } else if (adjustment < 0) {
-    await quotaService.decrementUsage(owner.userId, "TOTAL_EVENTS", Math.abs(adjustment));
-  }
-
-  createJobLogger(String(ingestJobId), "create-events-batch").info("Event creation tracked for quota", {
-    userId: owner.userId,
-    eventsCreated: actualEventsCreated,
-    reservedEvents,
-    ingestJobId,
-  });
-};
-
-export const releaseReservedEventQuota = async (
-  payload: Payload,
-  ingestJobId: string | number,
-  reservedEvents: number
-): Promise<void> => {
-  if (reservedEvents <= 0) return;
-
-  const owner = await getEventQuotaOwner(payload, ingestJobId);
-  if (!owner) return;
-
-  const quotaService = createQuotaService(payload);
-  await quotaService.decrementUsage(owner.userId, "TOTAL_EVENTS", reservedEvents);
+/** Release the job's event charges once its events were rolled back. */
+export const releaseReservedEventQuota = async (payload: Payload, ingestJobId: string | number): Promise<void> => {
+  const released = await releaseEventQuota(payload, Number(ingestJobId));
+  if (released > 0) logger.info({ ingestJobId, released }, "Released event quota of a rolled-back import");
 };
 
 export const markJobCompleted = async (
   payload: Payload,
   ingestJobId: string | number,
-  reservedEventQuota = 0,
+  generation: number,
   eventsUpdated = 0
 ): Promise<number> => {
   // Re-query job for current state (errors may have accumulated across batches)
@@ -136,7 +101,20 @@ export const markJobCompleted = async (
     },
   });
 
-  await reconcileReservedEventQuota(payload, ingestJobId, reservedEventQuota, newEventsCreated);
+  const owner = await getEventQuotaOwner(payload, ingestJobId);
+  if (owner) {
+    await settleEventQuota(payload, {
+      ingestJobId: Number(ingestJobId),
+      generation,
+      user: owner.user,
+      actual: newEventsCreated,
+    });
+    createJobLogger(String(ingestJobId), "create-events-batch").info("Event creation tracked for quota", {
+      userId: owner.userId,
+      eventsCreated: newEventsCreated,
+      generation,
+    });
+  }
   return newEventsCreated;
 };
 
@@ -192,17 +170,14 @@ export const checkEventQuotaBeforeProcessing = async (
     return 0;
   }
 
-  // Quota phase 2 of 3: re-check per-import quota and atomically reserve
-  // TOTAL_EVENTS before the raw Drizzle bulk insert bypasses Payload hooks.
-  // See also: phase 1 (gate) in workflows/review-checks.ts, phase 3
-  // reconciliation in markJobCompleted.
+  // Quota phase 2 of 3: re-check per-import quota and reserve TOTAL_EVENTS in the
+  // ledger before the raw bulk insert; phase 3 settles it in markJobCompleted.
   const quotaService = createQuotaService(payload);
 
   // Per-import gate counts every row that will be written, including in-place
   // updates of existing events under the "update" strategy.
   const uniqueRows = getUniqueRowsForQuota(job);
 
-  // Check if this import would exceed the per-import limit
   const quotaCheck = await quotaService.checkQuota(user, "EVENTS_PER_IMPORT", uniqueRows);
 
   if (!quotaCheck.allowed) {
@@ -215,10 +190,13 @@ export const checkEventQuotaBeforeProcessing = async (
   // TOTAL_EVENTS is a lifetime count of events that EXIST — reserve only for
   // newly-created events, never in-place updates. Reserving `uniqueRows` here
   // would over-charge "update"-strategy re-imports that re-process the same rows.
-  const newEvents = getNewEventCountForQuota(job);
-  if (newEvents <= 0) return 0;
-
-  await quotaService.checkAndIncrementUsage(user, "TOTAL_EVENTS", newEvents);
+  const newEvents = Math.max(0, getNewEventCountForQuota(job));
+  await reserveEventQuota(payload, {
+    ingestJobId: Number(job.id),
+    generation: Number(job.generation ?? 0),
+    user,
+    amount: newEvents,
+  });
   return newEvents;
 };
 
@@ -238,29 +216,17 @@ export const cleanupPriorAttempt = async (
   // and their originals lost. No-op when no snapshot sidecar exists.
   const { failures: restoreFailures } = await EventSnapshotStore.restoreAndClear(payload, ingestJobId, log);
 
-  // If any restore failed, the sidecar is kept and some updated event still
-  // carries `ingestJob = thisJob` with `created_at >= job.createdAt` — i.e. it
-  // looks EXACTLY like a fresh insert to the delete filter below. Deleting now
-  // could destroy a concurrently-created foreign event we failed to revert, so
-  // skip the delete entirely and let the next attempt / onFail retry the restore
-  // first. (An orphaned fresh insert is recoverable; deleting real data is not.)
+  // A kept sidecar means an updated event still looks like a fresh insert to the delete
+  // below, and a new write would build on it. Throw so the retry restores first.
   if (restoreFailures > 0) {
-    log.warn("Skipping prior-attempt insert cleanup until all snapshots restore", { ingestJobId, restoreFailures });
-    return;
+    throw new Error(`${restoreFailures} event snapshot(s) could not be restored; the import stops until they are`);
   }
 
-  // Only delete events this job actually CREATED in a prior attempt — never the
-  // pre-existing events it updated in place. Under `duplicateStrategy: "update"`,
-  // `tryUpdateExistingEvent` reassigns an existing event's `ingestJob` to this
-  // job (so the completion count includes updates), which means a bare
-  // `ingestJob = thisJob` delete would wipe real, previously-imported data when
-  // a mid-stream failure triggers a retry. Fresh inserts are stamped with
-  // `createdAt = now` during create-events (several stages after the job row is
-  // created), whereas in-place updates leave `created_at` untouched (Payload
-  // only bumps `updated_at`). So `created_at >= job.createdAt` keeps the updated
-  // originals and removes only this attempt's inserts. The restore above already
-  // reverted (and un-stamped `ingestJob` on) every updated event, so only true
-  // fresh inserts remain matching.
+  // Only delete events this job CREATED in a prior attempt, never pre-existing events it
+  // updated in place: under "update", `tryUpdateExistingEvent` reassigns `ingestJob` to this
+  // job, so a bare `ingestJob = thisJob` delete would wipe previously-imported data. Inserts
+  // get `createdAt = now` (after the job row exists) while updates keep `created_at`, so
+  // `created_at >= job.createdAt` matches only inserts; the restore above un-stamped updates.
   const job = await payload.findByID({ collection: COLLECTION_NAMES.INGEST_JOBS, id: ingestJobId });
   const jobCreatedAt = typeof job?.createdAt === "string" ? job.createdAt : null;
   if (!jobCreatedAt) {
@@ -302,8 +268,7 @@ export const cleanupPriorAttempt = async (
     log.info("Cleaned up events from prior attempt", { ingestJobId, deletedTotal });
   }
 
-  // Clear the previous attempt's row errors too. updateJobErrors MERGES into
-  // whatever is stored, and the caller always passes a stored count of 0, so a
-  // retry listed every bad row twice and could push the list past its cap.
+  // Clear the previous attempt's row errors too: updateJobErrors MERGES into the stored list
+  // and the caller passes a stored count of 0, so stale entries would be listed twice.
   await payload.update({ collection: COLLECTION_NAMES.INGEST_JOBS, id: ingestJobId, data: { errors: [] } });
 };

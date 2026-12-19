@@ -10,7 +10,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
 
-import { getEnv, resetEnv } from "@/lib/config/env";
+import { getEnv, isBuildPhase, resetEnv } from "@/lib/config/env";
 import { TEST_SECRETS } from "@/tests/constants/test-credentials";
 
 describe("getEnv", () => {
@@ -199,6 +199,32 @@ describe("getEnv", () => {
     });
   });
 
+  describe("isBuildPhase", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("ignores SKIP_DB_CHECK in production, so Payload keeps the real secret", () => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("NEXT_PHASE", "");
+      vi.stubEnv("SKIP_DB_CHECK", "true");
+      expect(isBuildPhase()).toBe(false);
+    });
+
+    it("is true during next build in production", () => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("NEXT_PHASE", "phase-production-build");
+      expect(isBuildPhase()).toBe(true);
+    });
+
+    it("honours SKIP_DB_CHECK outside production", () => {
+      vi.stubEnv("NODE_ENV", "development");
+      vi.stubEnv("NEXT_PHASE", "");
+      vi.stubEnv("SKIP_DB_CHECK", "true");
+      expect(isBuildPhase()).toBe(true);
+    });
+  });
+
   describe("runtime schema validation failures", () => {
     it("throws ZodError when DATABASE_URL is missing in non-test mode", () => {
       // Force runtime schema by disabling all relaxation triggers
@@ -213,7 +239,6 @@ describe("getEnv", () => {
       try {
         expect(() => getEnv()).toThrow(ZodError);
       } finally {
-        // Restore all env vars
         for (const key of Object.keys(process.env)) {
           if (!(key in saved)) delete process.env[key];
         }

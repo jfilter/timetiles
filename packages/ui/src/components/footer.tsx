@@ -128,7 +128,7 @@ const FooterTagline = ({ className, children, ref, ...props }: React.ComponentPr
 );
 FooterTagline.displayName = "FooterTagline";
 
-// eslint-disable-next-line sonarjs/no-identical-functions -- mirrors FooterColumn; kept distinct for semantic naming in consumer JSX
+// oxlint-disable-next-line sonarjs/no-identical-functions -- mirrors FooterColumn; kept distinct for semantic naming in consumer JSX
 const FooterSection = ({ className, children, ref, ...props }: React.ComponentProps<"div">) => (
   <div ref={ref} className={cn(className)} {...props}>
     {children}
@@ -202,11 +202,20 @@ const FooterCredits = ({ className, children, ref, ...props }: React.ComponentPr
 );
 FooterCredits.displayName = "FooterCredits";
 
+/** Slim footer bar without decoration, for a single line such as a copyright notice. */
+const FooterCompact = ({ className, children, ref, ...props }: React.ComponentProps<"footer">) => (
+  <footer ref={ref} className={cn("border-border bg-background border-t py-6", className)} {...props}>
+    <div className="text-muted-foreground container mx-auto max-w-7xl px-8 font-sans text-sm">{children}</div>
+  </footer>
+);
+FooterCompact.displayName = "FooterCompact";
+
 export {
   Footer,
   FooterBottom,
   FooterBrand,
   FooterColumn,
+  FooterCompact,
   FooterContent,
   footerContentVariants,
   FooterCredits,

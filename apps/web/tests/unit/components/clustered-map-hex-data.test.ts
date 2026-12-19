@@ -25,7 +25,8 @@ describe("buildHoverFetchParams", () => {
 
     const params = buildHoverFetchParams(pageParams, parentCells, 9.4, bounds, scope);
 
-    expect(params.get("catalog")).toBe("7");
+    // The main event queries ignore `catalog`, so hover must not narrow by it either.
+    expect(params.has("catalog")).toBe(false);
     expect(params.get("datasets")).toBe("10,11");
     expect(params.get("startDate")).toBe("2024-01-01");
     expect(params.get("endDate")).toBe("2024-12-31");
@@ -77,8 +78,8 @@ describe("buildH3HexData antimeridian handling", () => {
     const ring = ringOf(buildH3HexData("h3", [cluster(STRADDLING_CELL)]), 0);
     const lngs = ring.map(([lng]) => lng);
 
-    // A hexagon is a fraction of a degree wide — before normalization this span
-    // was ~360, which MapLibre drew as a band across the whole map.
+    // A hexagon is a fraction of a degree wide — an unnormalized span is ~360,
+    // which MapLibre draws as a band across the whole map.
     expect(Math.max(...lngs) - Math.min(...lngs)).toBeLessThan(1);
     // Vertices past the antimeridian stay unwrapped (>180); MapLibre wraps them.
     expect(Math.max(...lngs)).toBeGreaterThan(180);

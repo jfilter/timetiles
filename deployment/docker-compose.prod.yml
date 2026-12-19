@@ -74,16 +74,10 @@ services:
         max-file: "5"
     # No ports exposed directly - nginx handles this.
     #
-    # 3000 is hardcoded here and below, deliberately. It used to be
-    # ${CONTAINER_PORT:-3000}, which made the port look configurable while two
-    # consumers ignored it: this service's healthcheck hardcodes 3000, and
-    # nginx/nginx.conf hardcodes `server web:3000`. Setting CONTAINER_PORT
-    # therefore moved the listener away from both, so web never reported
-    # healthy, the workers (which gate on web's health) never started, and nginx
-    # proxied to a closed port -- the whole stack deadlocked on a knob the
-    # template advertised. nginx.conf is a plain bind-mounted file with no
-    # substitution step for compose-only installs, so there is nowhere to
-    # honour the value; the knob is gone from .env.production.example instead.
+    # 3000 is hardcoded here and below, deliberately: the healthcheck and
+    # nginx's `server web:3000` upstream (a bind-mounted file with no
+    # substitution step) both assume it, so a configurable port would only
+    # move the listener away from them and deadlock the stack.
     expose:
       - "3000"
     # Allow the web container to reach host-native services (e.g., scraper runner)
@@ -112,7 +106,7 @@ services:
 
       # Payload CMS
       PAYLOAD_SECRET: ${PAYLOAD_SECRET}
-      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL:-http://localhost:3000}
+      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL}
 
       # Application
       NODE_ENV: ${NODE_ENV:-production}
@@ -135,9 +129,8 @@ services:
       # Logging (all containers write to /var/log/timetiles/ via shared volume)
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LOG_FILE: /var/log/timetiles/web.log
-      # Without this the value in .env.production never reaches the container:
-      # compose has no env_file, so the app always used the in-memory store --
-      # per-process counters and an empty pg table, with nothing logged.
+      # Compose has no env_file: without this line the value in .env.production
+      # never reaches the container and the app silently uses the in-memory store.
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-memory}
       # Absolute and shared, because the pieces live in different containers:
       # a worker writes the file, web stat()s the stored absolute path to serve
@@ -153,6 +146,8 @@ services:
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
       EMAIL_SMTP_TLS_SERVERNAME: ${EMAIL_SMTP_TLS_SERVERNAME:-}
+      EMAIL_SMTP_REQUIRE_TLS: ${EMAIL_SMTP_REQUIRE_TLS:-true}
+      EMAIL_DISABLED: ${EMAIL_DISABLED:-false}
       EMAIL_FROM: ${EMAIL_FROM}
       EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-${EMAIL_FROM}}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-TimeTiles}
@@ -191,9 +186,8 @@ services:
       # Long enough to cover a slow migration. This container applies pending
       # migrations during Payload init, and /api/health cannot answer until
       # that finishes, so the startup grace period has to outlast the longest
-      # plausible migration rather than a normal boot. It also gates more than
-      # itself now: the workers wait for this health check, so a premature
-      # "unhealthy" here would keep them from starting at all.
+      # plausible migration rather than a normal boot. The workers wait for this
+      # health check, so a premature "unhealthy" keeps them from starting at all.
       start_period: 180s
 
   # Ingest worker — processes ingest workflows (high throughput)
@@ -221,23 +215,24 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    command: [
+    # The worker script handles schedules of its own queue (cache cleanup lives
+    # here, next to the ingest cache) and, on SIGTERM, finishes the running jobs
+    # before it exits. The grace period bounds that wait; recovery covers the rest.
+    command:
+      [
         "node",
         "/app/node_modules/.pnpm/node_modules/payload/bin.js",
-        "jobs:run",
-        "--cron",
-        "*/10 * * * * *",
-        "--queue",
+        "run",
+        "scripts/jobs-worker.ts",
         "ingest",
-        "--limit",
         "10",
-        # Schedule cache cleanup in the process that owns the ingest cache.
-        "--handle-schedules",
+        "10",
       ]
+    stop_grace_period: 5m
     environment:
       DATABASE_URL: postgresql://${DB_USER:-timetiles_user}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-timetiles}
       PAYLOAD_SECRET: ${PAYLOAD_SECRET}
-      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL:-http://localhost:3000}
+      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL}
       NODE_ENV: ${NODE_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LOG_FILE: /var/log/timetiles/worker-ingest.log
@@ -247,9 +242,8 @@ services:
       # comes up. depends_on below keeps this container from starting until web
       # reports healthy, which it only does after its migrations finished.
       RUN_MIGRATIONS: "false"
-      # Without this the value in .env.production never reaches the container:
-      # compose has no env_file, so the app always used the in-memory store --
-      # per-process counters and an empty pg table, with nothing logged.
+      # Compose has no env_file: without this line the value in .env.production
+      # never reaches the container and the app silently uses the in-memory store.
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-memory}
       # Transactional mail is queued as a job and therefore SENT BY A WORKER,
       # not by web. Without these the worker falls through to the no-op
@@ -259,6 +253,8 @@ services:
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
       EMAIL_SMTP_TLS_SERVERNAME: ${EMAIL_SMTP_TLS_SERVERNAME:-}
+      EMAIL_SMTP_REQUIRE_TLS: ${EMAIL_SMTP_REQUIRE_TLS:-true}
+      EMAIL_DISABLED: ${EMAIL_DISABLED:-false}
       EMAIL_FROM: ${EMAIL_FROM}
       EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-${EMAIL_FROM}}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-TimeTiles}
@@ -282,7 +278,7 @@ services:
     networks:
       - timetiles-network
     # Image carries an HTTP-based HEALTHCHECK (Dockerfile.prod) that targets
-    # the Next.js server. Workers run `payload jobs:run` instead, so they
+    # the Next.js server. Workers run `scripts/jobs-worker.ts` instead, so they
     # never bind a port — the inherited check would always fail. Disable.
     healthcheck:
       disable: true
@@ -305,33 +301,30 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    command: [
+    # One queue per worker: Payload matches the queue with `equals`, so a
+    # "default,maintenance" value would match no job at all.
+    command:
+      [
         "node",
         "/app/node_modules/.pnpm/node_modules/payload/bin.js",
-        "jobs:run",
-        "--cron",
-        "*/1 * * * *",
-        # One queue per worker. --queue takes exactly one value: Payload matches
-        # it with `equals`, so "default,maintenance" matched no job at all and
-        # both queues silently accumulated work that was never tried.
-        "--queue",
+        "run",
+        "scripts/jobs-worker.ts",
         "default",
-        "--limit",
         "20",
-        "--handle-schedules",
+        "60",
       ]
+    stop_grace_period: 1m
     environment:
       DATABASE_URL: postgresql://${DB_USER:-timetiles_user}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-timetiles}
       PAYLOAD_SECRET: ${PAYLOAD_SECRET}
-      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL:-http://localhost:3000}
+      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL}
       NODE_ENV: ${NODE_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LOG_FILE: /var/log/timetiles/worker-general.log
       # See worker-ingest: only web migrates, and this container waits for it.
       RUN_MIGRATIONS: "false"
-      # Without this the value in .env.production never reaches the container:
-      # compose has no env_file, so the app always used the in-memory store --
-      # per-process counters and an empty pg table, with nothing logged.
+      # Compose has no env_file: without this line the value in .env.production
+      # never reaches the container and the app silently uses the in-memory store.
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-memory}
       # Absolute and shared, because the pieces live in different containers:
       # a worker writes the file, web stat()s the stored absolute path to serve
@@ -347,6 +340,8 @@ services:
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
       EMAIL_SMTP_TLS_SERVERNAME: ${EMAIL_SMTP_TLS_SERVERNAME:-}
+      EMAIL_SMTP_REQUIRE_TLS: ${EMAIL_SMTP_REQUIRE_TLS:-true}
+      EMAIL_DISABLED: ${EMAIL_DISABLED:-false}
       EMAIL_FROM: ${EMAIL_FROM}
       EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-${EMAIL_FROM}}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-TimeTiles}
@@ -375,9 +370,9 @@ services:
 
   # Maintenance worker — cleanup and retention jobs
   #
-  # Separate from worker-general because --queue takes exactly one value:
-  # Payload matches it with `equals`, so "default,maintenance" matched no
-  # job at all and both queues sat idle. --all-queues would cover them, but
+  # Separate from worker-general because a worker runs exactly one queue:
+  # Payload matches it with `equals`, so "default,maintenance" would match
+  # no job at all. `all` would cover them, but
   # it would also let this worker race worker-ingest for ingest jobs, and
   # Payload's concurrency-key guard reads before it locks -- two workers
   # polling the same instant can admit two different jobs sharing one key,
@@ -399,31 +394,25 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    command: [
+    # Each worker schedules only its OWN queue: handleSchedules skips any
+    # schedule whose queue differs (handleSchedules/index.js:36), so separate
+    # schedulers never double-queue, and one on `default` would leave the
+    # maintenance schedules unqueued.
+    command:
+      [
         "node",
         "/app/node_modules/.pnpm/node_modules/payload/bin.js",
-        "jobs:run",
-        "--cron",
-        "*/1 * * * *",
-        # One queue per worker. --queue takes exactly one value: Payload matches
-        # it with `equals`, so "default,maintenance" matched no job at all and
-        # both queues silently accumulated work that was never tried.
-        "--queue",
+        "run",
+        "scripts/jobs-worker.ts",
         "maintenance",
-        "--limit",
         "20",
-        # Each worker schedules only its OWN queue: handleSchedules skips any
-        # schedule whose queue differs from --queue (handleSchedules/index.js:36).
-        # A single scheduler on `default` therefore left the maintenance
-        # schedules unqueued -- this worker consumed a queue nobody filled.
-        # Separate schedulers are safe because the filter makes their work
-        # disjoint; they would only double-queue if they shared a queue.
-        "--handle-schedules",
+        "60",
       ]
+    stop_grace_period: 1m
     environment:
       DATABASE_URL: postgresql://${DB_USER:-timetiles_user}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-timetiles}
       PAYLOAD_SECRET: ${PAYLOAD_SECRET}
-      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL:-http://localhost:3000}
+      NEXT_PUBLIC_PAYLOAD_URL: ${NEXT_PUBLIC_PAYLOAD_URL}
       NODE_ENV: ${NODE_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LOG_FILE: /var/log/timetiles/worker-maintenance.log
@@ -431,9 +420,8 @@ services:
       INGEST_FILE_ORPHAN_GRACE_HOURS: ${INGEST_FILE_ORPHAN_GRACE_HOURS:-12}
       # See worker-ingest: only web migrates, and this container waits for it.
       RUN_MIGRATIONS: "false"
-      # Without this the value in .env.production never reaches the container:
-      # compose has no env_file, so the app always used the in-memory store --
-      # per-process counters and an empty pg table, with nothing logged.
+      # Compose has no env_file: without this line the value in .env.production
+      # never reaches the container and the app silently uses the in-memory store.
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-memory}
       # Absolute and shared, because the pieces live in different containers:
       # a worker writes the file, web stat()s the stored absolute path to serve
@@ -449,6 +437,8 @@ services:
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
       EMAIL_SMTP_TLS_SERVERNAME: ${EMAIL_SMTP_TLS_SERVERNAME:-}
+      EMAIL_SMTP_REQUIRE_TLS: ${EMAIL_SMTP_REQUIRE_TLS:-true}
+      EMAIL_DISABLED: ${EMAIL_DISABLED:-false}
       EMAIL_FROM: ${EMAIL_FROM}
       EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-${EMAIL_FROM}}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-TimeTiles}
@@ -478,7 +468,7 @@ services:
 
   # Nginx reverse proxy with SSL support
   nginx:
-    image: nginx:${NGINX_VERSION:-1.27-alpine}
+    image: nginx:${NGINX_VERSION:-1.30.7-alpine}
     container_name: ${COMPOSE_PROJECT_NAME:-timetiles}-nginx
     restart: unless-stopped
     security_opt:
@@ -530,8 +520,7 @@ services:
       - letsencrypt:/etc/letsencrypt
       # Pin /var/lib/letsencrypt to a named volume. The certbot image declares
       # it as an image-level VOLUME; left unmapped, Docker spawns a fresh
-      # ANONYMOUS volume on every container recreate (a health-check restart
-      # loop once stranded ~1150 empty ones on a staging host). Naming it also
+      # ANONYMOUS volume on every container recreate. Naming it also
       # lets certbot keep its work/archive state across recreates.
       - letsencrypt-lib:/var/lib/letsencrypt
       - certbot-webroot:/var/www/certbot
@@ -560,6 +549,9 @@ volumes:
 networks:
   timetiles-network:
     driver: bridge
+    driver_opts:
+      # Host firewall rules must survive Compose network recreation.
+      com.docker.network.bridge.name: ${DOCKER_BRIDGE_NAME:-br-timetiles}
     # Pinned, not left to Docker's allocator.
     #
     # The host firewall has to name this range. worker-ingest reaches the
@@ -570,8 +562,8 @@ networks:
     # An auto-allocated subnet cannot be named that way: Docker hands out
     # 172.17→172.31 in creation order, so the range this network gets depends on
     # what else exists on the host and changes when networks are recreated —
-    # a firewall rule written against it would go stale silently and every
-    # scraper run would start failing again.
+    # a firewall rule written against it would go stale silently and break
+    # every scraper run.
     #
     # 172.16.238.0/24 is deliberate on both ends: inside 172.16.0.0/12, so
     # TRUSTED_PROXY_CIDRS and postgres's ALLOW_IP_RANGE still cover it and the

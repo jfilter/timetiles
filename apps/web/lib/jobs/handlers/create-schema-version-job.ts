@@ -7,7 +7,7 @@
  * @module
  */
 import { eq, sql } from "@payloadcms/db-postgres/drizzle";
-import type { Payload } from "payload";
+import { commitTransaction, initTransaction, killTransaction, type Payload, type PayloadRequest } from "payload";
 
 import { COLLECTION_NAMES, JOB_TYPES, PROCESSING_STAGE } from "@/lib/constants/ingest-constants";
 import { getUniqueRowsForQuota } from "@/lib/ingest/import-quota";
@@ -20,13 +20,13 @@ import { compareSchemas } from "@/lib/services/schema-builder/schema-comparison"
 import { getFieldStats } from "@/lib/types/schema-detection";
 import { isRecord } from "@/lib/utils/is-record";
 import { datasets } from "@/payload-generated-schema";
+import type { IngestJob } from "@/payload-types";
 
 import type { CreateSchemaVersionJobInput } from "../types/job-inputs";
 import { buildFieldTypes } from "../utils/event-creation-helpers";
 import type { JobHandlerContext } from "../utils/job-context";
 import { createStandardOnFail, loadDataset, loadIngestJob, setJobStage } from "../utils/resource-loading";
 
-// Helper to check if schema version creation should be skipped
 const shouldSkipSchemaVersionCreation = (job: {
   datasetSchemaVersion?: unknown;
   schemaValidation?: { approved?: boolean | null; requiresApproval?: boolean | null };
@@ -55,7 +55,8 @@ const asSchemaObject = (raw: unknown): Record<string, unknown> => (isRecord(raw)
 const findReusableSchemaVersion = async (
   payload: Payload,
   datasetId: number | string,
-  jobSchema: unknown
+  jobSchema: unknown,
+  req: PayloadRequest
 ): Promise<{ id: number; versionNumber: number } | null> => {
   const latest = await payload.find({
     collection: COLLECTION_NAMES.DATASET_SCHEMAS,
@@ -63,6 +64,7 @@ const findReusableSchemaVersion = async (
     sort: "-versionNumber",
     limit: 1,
     overrideAccess: true,
+    req,
   });
 
   const latestVersion = latest.docs[0];
@@ -72,29 +74,82 @@ const findReusableSchemaVersion = async (
   return comparison.changes.length === 0 ? { id: latestVersion.id, versionNumber: latestVersion.versionNumber } : null;
 };
 
-// Helper to extract approvedBy user ID
 const getApprovedById = (approvedBy: unknown): number | null => {
-  // If it's a populated user object with an id property
   if (typeof approvedBy === "object" && approvedBy && "id" in approvedBy) {
     return approvedBy.id as number;
   }
-  // If it's a direct user ID
   if (typeof approvedBy === "number") {
     return approvedBy;
   }
-  // Otherwise null
   return null;
 };
 
+/**
+ * Reuse or create the schema version and link the job to it in one transaction under
+ * the per-dataset schema lock, so two sheets with the same schema cannot both create one.
+ */
+const resolveSchemaVersion = async (
+  payload: Payload,
+  job: IngestJob,
+  datasetId: number,
+  logger: ReturnType<typeof createJobLogger>
+): Promise<{ id: number; versionNumber: number }> => {
+  const req = { payload, transactionID: undefined, context: {} } as unknown as PayloadRequest;
+  const ownsTransaction = await initTransaction(req);
+  try {
+    await SchemaVersioningService.lockDataset(payload, datasetId, req);
+
+    // Reuse the latest version when the schema is unchanged, so a stable feed does not
+    // append an identical dataset-schemas row on every run.
+    let schemaVersion = await findReusableSchemaVersion(payload, datasetId, job.schema, req);
+    if (schemaVersion) {
+      logger.info("Schema unchanged — linking existing schema version", {
+        ingestJobId: job.id,
+        schemaVersionId: schemaVersion.id,
+        versionNumber: schemaVersion.versionNumber,
+      });
+    } else {
+      const isAutoApproved = !job.schemaValidation?.requiresApproval;
+      const approvedById = isAutoApproved ? null : getApprovedById(job.schemaValidation?.approvedBy);
+      logger.info("Creating schema version", { ingestJobId: job.id, datasetId, isAutoApproved, approvedById });
+
+      schemaVersion = await SchemaVersioningService.createSchemaVersion(payload, {
+        dataset: datasetId,
+        schema: job.schema,
+        fieldMetadata: getFieldStats(job) || {},
+        fieldMappings: planToSchemaFieldMappings(readInterpretationPlan(job)),
+        autoApproved: isAutoApproved,
+        approvedBy: approvedById,
+        ingestSources: [],
+        req,
+      });
+    }
+
+    await payload.update({
+      collection: COLLECTION_NAMES.INGEST_JOBS,
+      id: job.id,
+      data: { datasetSchemaVersion: schemaVersion.id },
+      req,
+    });
+    if (ownsTransaction) await commitTransaction(req);
+    return schemaVersion;
+  } catch (error) {
+    if (ownsTransaction) await killTransaction(req);
+    throw error;
+  }
+};
+
+const RETRIES = 1;
+
 export const createSchemaVersionJob = {
   slug: JOB_TYPES.CREATE_SCHEMA_VERSION,
-  retries: 1,
+  retries: RETRIES,
   outputSchema: [
     { name: "versionNumber", type: "number" as const },
     { name: "skipped", type: "checkbox" as const },
     { name: "reason", type: "text" as const },
   ],
-  onFail: createStandardOnFail("create-schema-version"),
+  onFail: createStandardOnFail("create-schema-version", { retries: RETRIES }),
   handler: async (context: JobHandlerContext) => {
     const { payload } = context.req;
     const input = (context.input ?? context.job?.input) as CreateSchemaVersionJobInput["input"];
@@ -105,7 +160,6 @@ export const createSchemaVersionJob = {
     logger.info("Creating schema version after approval", { ingestJobId });
 
     try {
-      // Get import job
       const job = await loadIngestJob(payload, ingestJobId);
 
       // Set stage for UI progress tracking (workflow controls sequencing)
@@ -120,7 +174,6 @@ export const createSchemaVersionJob = {
         uniqueRows
       );
 
-      // Check if we should skip
       const skipCheck = shouldSkipSchemaVersionCreation(job);
       if (skipCheck.skip) {
         logger.info("Skipping schema version creation", { ingestJobId, reason: skipCheck.reason });
@@ -138,62 +191,17 @@ export const createSchemaVersionJob = {
       const dataset = await loadDataset(payload, job.dataset);
       const fieldStats = getFieldStats(job);
 
-      // Reuse the latest version when the schema is unchanged — otherwise
-      // every successful import of a stable feed (e.g. an hourly scheduled
-      // URL) appends an identical dataset-schemas row, growing version
-      // history unboundedly and making it useless.
-      const existingVersion = await findReusableSchemaVersion(payload, dataset.id, job.schema);
-      let schemaVersion: { id: number; versionNumber: number };
-      if (existingVersion) {
-        logger.info("Schema unchanged — linking existing schema version", {
-          ingestJobId,
-          schemaVersionId: existingVersion.id,
-          versionNumber: existingVersion.versionNumber,
-        });
-        schemaVersion = existingVersion;
-      } else {
-        // Determine if this is auto-approved or manual-approved
-        const isAutoApproved = !job.schemaValidation?.requiresApproval;
-        const approvedById = isAutoApproved ? null : getApprovedById(job.schemaValidation?.approvedBy);
-
-        logger.info("Creating schema version", { ingestJobId, datasetId: dataset.id, isAutoApproved, approvedById });
-
-        schemaVersion = await SchemaVersioningService.createSchemaVersion(payload, {
-          dataset: dataset.id,
-          schema: job.schema,
-          fieldMetadata: fieldStats || {},
-          fieldMappings: planToSchemaFieldMappings(readInterpretationPlan(job)),
-          autoApproved: isAutoApproved,
-          approvedBy: approvedById,
-          ingestSources: [],
-          // No workflow req: parallel sheets share it, and with it Payload's transaction slot.
-        });
-      }
-
-      // Update job with schema version
-      await payload.update({
-        collection: COLLECTION_NAMES.INGEST_JOBS,
-        id: ingestJobId,
-        data: { datasetSchemaVersion: schemaVersion.id },
-      });
+      // Own transaction, not the workflow req: parallel sheets share that one's transaction slot.
+      const schemaVersion = await resolveSchemaVersion(payload, job, dataset.id, logger);
 
       logger.info("Schema version resolved", { ingestJobId, schemaVersionId: schemaVersion.id });
 
-      // Sync this sheet's field metadata onto the dataset so the categorical
-      // filter UI can read it. Multiple sheets can map to the SAME dataset and
-      // run in parallel (see process-sheets), so a wholesale update here is
-      // last-writer-wins: each write replaced the whole object and dropped the
-      // other sheets' fields, so their enum filters vanished. Merge atomically at
-      // the DB level with the jsonb `||` operator instead — a single UPDATE with
-      // no read-modify-write race, preserving the union of field keys. isPublic
-      // and owner are untouched, so the datasets afterChange sync stays a no-op.
-      //
-      // Known consequence: `||` unions keys, so a field that disappears from the
-      // source keeps its (now stale) entry here. Pruning is deliberately NOT done
-      // from this job — a single sheet only ever knows its own subset of the
-      // dataset's fields, and dropping the rest is exactly the last-writer-wins
-      // bug the merge exists to prevent. Reconciling removed fields needs a
-      // dataset-level pass that can see every sheet/source feeding the dataset.
+      // Sync this sheet's field metadata onto the dataset for the categorical filter UI. Sheets
+      // mapped to the same dataset run in parallel (see process-sheets), so merge atomically with
+      // jsonb `||` in one UPDATE rather than replacing the object, which would drop other sheets'
+      // fields. isPublic and owner are untouched, so the datasets afterChange sync stays a no-op.
+      // `||` never prunes: a field gone from the source keeps a stale entry. Pruning needs a
+      // dataset-level pass that sees every sheet feeding the dataset.
       if (fieldStats && Object.keys(fieldStats).length > 0) {
         // `buildFieldTypes` returns null when no column falls into a type group (e.g. every
         // column is free text). Merging that would evaluate as `'{}'::jsonb || 'null'::jsonb`,
