@@ -143,7 +143,7 @@ export const RangeFiltersParamSchema = filterRecord(
   z
     // z.number() already rejects NaN/Infinity in Zod 4, so no explicit .finite() needed.
     .object({ min: z.number().nullable().optional(), max: z.number().nullable().optional() })
-    .refine((r) => r.min == null || r.max == null || r.min <= r.max, { message: "min must be ≤ max" })
+    .refine((r) => r.min == null || r.max == null || r.min <= r.max, { error: "min must be ≤ max" })
 );
 
 /** Degrees a zero-height viewport is widened by — about 1 cm, far below any display precision. */

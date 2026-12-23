@@ -242,7 +242,7 @@ const manifestSchema = z.object({
             buildTransformsFromDataset({
               ingestTransforms: [{ ...transform, id: "manifest-validation", active: true }],
             }).length === 1,
-          { message: "Incomplete transform configuration" }
+          { error: "Incomplete transform configuration" }
         )
     )
     .optional(),

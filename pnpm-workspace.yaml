@@ -8,17 +8,17 @@ catalog:
   # Core framework
   react: ^19.3.1
   react-dom: ^19.3.1
-  next: ^16.5.1
+  next: ^16.5.3
   next-themes: ^0.4.6
   zod: ^4.6.7
   # Type definitions
-  "@types/react": ^19.3.3
+  "@types/react": ^19.3.4
   "@types/react-dom": ^19.3.0
   "@types/node": ^26.6.12
   # Build tooling
   typescript: ^6.0.3
   eslint: ^9.39.5
-  tsx: ^4.23.15
+  tsx: ^4.23.16
   tsup: ^9.0.0
   # Testing
   # Exact versions that move together: @vitest/coverage-v8 declares a strict `vitest@=X` peer,
@@ -30,5 +30,5 @@ catalog:
   echarts: ^6.1.0
   echarts-for-react: ^3.1.0
   # Shared libraries
-  lucide-react: ^1.91.0
+  lucide-react: ^1.96.0
   franc: ^6.2.0
