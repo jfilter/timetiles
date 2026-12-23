@@ -23,8 +23,9 @@ catalog:
   # Testing
   # Exact versions that move together: @vitest/coverage-v8 declares a strict `vitest@=X` peer,
   # so letting one float breaks the install.
-  vitest: 4.1.12
-  "@vitest/coverage-v8": 4.1.12
+  vitest: 5.1.2
+  "@vitest/coverage-v8": 5.1.2
+  vite: ^8.4.5
   # Charting
   echarts: ^6.1.0
   echarts-for-react: ^3.1.0

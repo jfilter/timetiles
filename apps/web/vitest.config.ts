@@ -95,7 +95,7 @@ export default defineConfig({
           testTimeout: 10000,
         },
         // Server pages import @payload-config; the alias lets vi.mock replace it.
-        resolve: { alias: { "@payload-config": path.resolve(__dirname, "payload.config.ts") } },
+        resolve: { alias: { "@payload-config": path.resolve(import.meta.dirname, "payload.config.ts") } },
       },
       {
         extends: "./vitest.config.base.ts",
@@ -120,9 +120,9 @@ export default defineConfig({
           testTimeout: 30000,
           hookTimeout: 45000,
           server: { deps: { inline: [/tests\/utils/, /tests\/helpers/, /@payload-config/], fallbackCJS: true } },
-          deps: { optimizer: { web: { enabled: true, include: ["@tanstack/react-query", "papaparse"] } } },
+          deps: { optimizer: { client: { enabled: true, include: ["@tanstack/react-query", "papaparse"] } } },
         },
-        resolve: { alias: { "@payload-config": path.resolve(__dirname, "payload.config.ts") } },
+        resolve: { alias: { "@payload-config": path.resolve(import.meta.dirname, "payload.config.ts") } },
       },
       {
         extends: "./vitest.config.base.ts",
@@ -146,14 +146,14 @@ export default defineConfig({
           hookTimeout: 45000,
           // Server-side dependency optimization for better caching
           server: { deps: { inline: [/tests\/utils/, /tests\/helpers/, /@payload-config/], fallbackCJS: true } },
-          deps: { optimizer: { web: { enabled: true, include: ["@tanstack/react-query", "papaparse"] } } },
+          deps: { optimizer: { client: { enabled: true, include: ["@tanstack/react-query", "papaparse"] } } },
         },
-        resolve: { alias: { "@payload-config": path.resolve(__dirname, "payload.config.ts") } },
+        resolve: { alias: { "@payload-config": path.resolve(import.meta.dirname, "payload.config.ts") } },
       },
     ],
   },
   resolve: {
     ...baseConfig.resolve,
-    alias: { ...baseConfig.resolve?.alias, "@payload-config": path.resolve(__dirname, "payload.config.ts") },
+    alias: { ...baseConfig.resolve?.alias, "@payload-config": path.resolve(import.meta.dirname, "payload.config.ts") },
   },
 });
