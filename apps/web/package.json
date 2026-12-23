@@ -73,7 +73,7 @@
     "next-intl": "^4.17.5",
     "next-themes": "catalog:",
     "node-geocoder": "^4.4.1",
-    "nodemailer": "^10.6.6",
+    "nodemailer": "^10.6.7",
     "nuqs": "^2.10.3",
     "papaparse": "^5.7.2",
     "payload": "3.97.0",
