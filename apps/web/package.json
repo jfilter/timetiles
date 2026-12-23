@@ -56,7 +56,7 @@
     "@types/archiver": "^8.0.0",
     "@types/node-geocoder": "^4.2.6",
     "@types/papaparse": "^5.5.2",
-    "@xyflow/react": "^12.12.0",
+    "@xyflow/react": "^13.1.0",
     "archiver": "^8.0.0",
     "babel-plugin-react-compiler": "^1.0.0",
     "chardet": "^2.2.0",
