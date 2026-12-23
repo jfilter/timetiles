@@ -28,7 +28,7 @@
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
-    "glob": "^15.0.3",
+    "glob": "^15.0.5",
     "pagefind": "^1.6.0",
     "tsx": "catalog:",
     "typescript": "catalog:"
