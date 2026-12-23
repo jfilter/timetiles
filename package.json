@@ -105,7 +105,7 @@
     },
     "patchedDependencies": {
       "node-geocoder@4.4.1": "patches/node-geocoder@4.4.1.patch",
-      "payload@3.92.0": "patches/payload@3.92.0.patch",
+      "payload@3.97.0": "patches/payload@3.97.0.patch",
       "nextra-theme-docs@4.6.1": "patches/nextra-theme-docs@4.6.1.patch"
     }
   }
