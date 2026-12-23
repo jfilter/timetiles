@@ -248,13 +248,13 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: ^2.1.11
-        version: 2.1.11(hono@4.13.14)
+        version: 2.1.11(hono@5.0.2)
       '@timetiles/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       hono:
-        specifier: ^4.13.14
-        version: 4.13.14
+        specifier: ^5.0.2
+        version: 5.0.2
       pino:
         specifier: ^10.3.1
         version: 10.4.0
@@ -6278,9 +6278,9 @@ packages:
   hoist-non-react-statics@3.3.2:
     resolution: {integrity: sha512-/gGivxi8JPKWNm/W0jSmzcMPpfpPLc3dY/6GxhX2hQ9iGj3aDfklV4ET7NjKpSinLpJ5vafa9iiGIEZg10SfBw==}
 
-  hono@4.13.14:
-    resolution: {integrity: sha512-yhRLQ21U6qa9Hsu2N7Qcbh8tE+WKEcoErjIo56LeSGiGXGp9sA7UpE86Ui9uexb61KakiGwuHMn2QdV7w6i6kQ==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.2:
+    resolution: {integrity: sha512-vaAqPgcBs82Oe037YZbFX8gzufCZ6iUQWuRRbAdOI1Gw2CWXaJ0Ytdi0BAFyiKfMn6t7HimkOWtpldE9ne547w==}
+    engines: {node: '>=22.12.0'}
 
   html-encoding-sniffer@7.0.0:
     resolution: {integrity: sha512-UikN5yr7xsCDAq87Or5or0PAlD3HJJOKVzM05az588WnpDJ4Ux7a2A53Qi6gofGg2/EtvF/H4hCi/TXfCW4Y6w==}
@@ -10270,9 +10270,9 @@ snapshots:
       react-dom: 19.3.1(react@19.3.1)
       use-sync-external-store: 1.6.0(react@19.3.1)
 
-  '@hono/node-server@2.1.11(hono@4.13.14)':
+  '@hono/node-server@2.1.11(hono@5.0.2)':
     dependencies:
-      hono: 4.13.14
+      hono: 5.0.2
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -15231,7 +15231,7 @@ snapshots:
     dependencies:
       react-is: 16.13.1
 
-  hono@4.13.14: {}
+  hono@5.0.2: {}
 
   html-encoding-sniffer@7.0.0:
     dependencies:
