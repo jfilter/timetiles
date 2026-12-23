@@ -9,9 +9,10 @@
  * @category E2E Tests
  */
 import { AxeBuilder } from "@axe-core/playwright";
-import type { APIRequestContext, Browser, Page } from "@playwright/test";
+import type { APIRequestContext } from "@playwright/test";
 
 import { expect, test } from "../fixtures";
+import { isMobileLayout } from "../pages/responsive-layout";
 
 interface CreatedDoc {
   doc: { id: number };
@@ -23,14 +24,9 @@ const createDoc = async (request: APIRequestContext, collection: string, data: R
   return ((await response.json()) as CreatedDoc).doc.id;
 };
 
-const openAnonymous = async (browser: Browser, baseURL: string, path: string): Promise<Page> => {
-  const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
-  const page = await context.newPage();
-  await page.goto(path);
-  return page;
-};
-
 test.describe("Layout templates on CMS pages", () => {
+  test.use({ storageState: { cookies: [], origins: [] } });
+
   const suffix = crypto.randomUUID().slice(0, 8);
   const slugs = { minimal: `layout-minimal-${suffix}`, bare: `layout-bare-${suffix}`, draft: `layout-draft-${suffix}` };
   const created: { collection: string; id: number }[] = [];
@@ -83,8 +79,8 @@ test.describe("Layout templates on CMS pages", () => {
     await admin.dispose();
   });
 
-  test("minimal header and compact footer keep the landmarks and pass axe", async ({ browser, baseURL }) => {
-    const page = await openAnonymous(browser, baseURL, `/${slugs.minimal}`);
+  test("minimal header and compact footer keep the landmarks and pass axe", async ({ page }) => {
+    await page.goto(`/${slugs.minimal}`);
 
     const banner = page.getByRole("banner");
     await expect(banner.getByRole("link", { name: "TimeTiles" })).toBeVisible();
@@ -103,25 +99,27 @@ test.describe("Layout templates on CMS pages", () => {
 
     const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
     expect(results.violations).toEqual([]);
-    await page.context().close();
   });
 
-  test("none variants render no header or footer but keep main and the skip link", async ({ browser, baseURL }) => {
-    const page = await openAnonymous(browser, baseURL, `/${slugs.bare}`);
+  test("none variants render no header or footer but keep main and the skip link", async ({ page }) => {
+    await page.goto(`/${slugs.bare}`);
 
     await expect(page.getByRole("main")).toContainText(`Hero ${slugs.bare}`);
     await expect(page.getByRole("banner")).toHaveCount(0);
     await expect(page.getByRole("contentinfo")).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Skip to main content" })).toHaveAttribute("href", "#main-content");
-    await page.context().close();
   });
 
-  test("a draft template is not applied for anonymous visitors", async ({ browser, baseURL }) => {
-    const page = await openAnonymous(browser, baseURL, `/${slugs.draft}`);
+  test("a draft template is not applied for anonymous visitors", async ({ page }) => {
+    await page.goto(`/${slugs.draft}`);
 
     await expect(page.getByRole("main")).toContainText(`Hero ${slugs.draft}`);
-    await expect(page.getByRole("banner").getByRole("navigation")).toBeVisible();
+    const banner = page.getByRole("banner");
+    if (isMobileLayout(page)) {
+      await expect(banner.getByRole("button", { name: "Open navigation menu" })).toBeVisible();
+    } else {
+      await expect(banner.getByRole("navigation")).toBeVisible();
+    }
     await expect(page.getByRole("contentinfo")).toBeVisible();
-    await page.context().close();
   });
 });
