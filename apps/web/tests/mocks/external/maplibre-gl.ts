@@ -78,7 +78,6 @@ class MockMap {
 
 class MockMarker {
   private map: MockMap | null = null;
-  private popup: MockPopup | null = null;
   private readonly element: HTMLElement;
 
   constructor(options?: any) {
@@ -97,8 +96,7 @@ class MockMarker {
     return this;
   }
 
-  setPopup(popup: MockPopup) {
-    this.popup = popup;
+  setPopup(_popup: MockPopup) {
     return this;
   }
 
@@ -121,10 +119,7 @@ class MockMarker {
 }
 
 class MockPopup {
-  private content: string = "";
-
-  setHTML(html: string) {
-    this.content = html;
+  setHTML(_html: string) {
     return this;
   }
 
